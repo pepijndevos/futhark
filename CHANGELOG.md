@@ -5,13 +5,208 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
-## [0.29.0]
+## [0.30.0]
 
 ### Added
+
+* New **experimental** backend: `webgpu`. Many limitations.
+
+* Integer literals can now also match floating-point values in `case`.
+
+* Out-of-bounds literals are now detected in `case`.
+
+* Slice sections such as `(.[1:])` now have a non-existential return size,
+  similarly to their normal slice counterparts.
+
+* `futhark run` now checks size constraints on entry point inputs.
+
+* New backend: `futhark metal`, for Apple GPUs.  It does not support
+  `f64` in GPU code.
+  
+* `f16.trunc`, `f32.trunc`, `f64.trunc`: better rounding for large values.
+
+* The `multicore` and `ispc` backends now parallelise transpositions. Work by
+  Tobias Hans Egede D. Bjarnholt.
 
 ### Removed
 
 ### Changed
+
+* GPU executables use `--default-thread-block-size` and `--default-grid-size`.
+  Update invocations that use `--default-group-size` or `--default-num-groups`.
+
+* WASM backends: the `from_data` method now returns a promise instead of being
+  synchronous.
+
+* `%` on floating-point types now rounds toward negative infinity, just as
+  integers do.
+
+* When refining an abstract type of a module type, the refinement must not be
+  more lifted than the abstract type.
+
+* When a return explicitly ascripted return type on a function makes a size
+  existential, that is now respected even when a non-existential size can be
+  inferred from the function body.
+
+### Fixed
+
+* Incorrect hoisting of unsafe expressions out of SOACs. (#2612)
+
+* Incorrect substitution with matching certain higher-order modules. (#2615)
+
+* Another obscure module-related compiler crash. (#2616)
+
+* Compiler crash due to fusion using a duplicate name. (#2617)
+
+* Closures used through operator sections did not have their aliases tracked
+  properly.
+
+* Flattening could drop safety checks in some cases. (#2620)
+
+* A bug in the sinking optimisation could cause compiler crashes. (#2623)
+
+* A bug in variance tracking caused invalid tiling in GPU backends, which
+  could cause invalid results. (#2621)
+
+* An infinite loop in fusion. (#2624)
+
+* Abstract types created by anonymous module applications in the body of a
+  parametric module were shared by all applications of that parametric module,
+  which was unsound and could crash the compiler. (#2632)
+
+* A bug in the tracking of higher-order module substitutions (again) could cause
+  a compiler crash. (#2634)
+
+* Invalid copy removal could cause a compiler crash. (#2633)
+
+* Invalid CSE in the presence of some loops that produce fresh results. (#2638)
+
+* Compiler crash in defunctionalisation type to a mistake when checking
+  expression similarity. (#2639)
+
+* Incorrect derivatives for `atan` (and friends) and `cbrt`, in some cases not
+  even of the right type, which would crash the compiler.
+
+* The interpreter was unable to perform AD on multi-parameter builtin functions.
+
+* Taking the derivative of `ldexp` would crash the compiler due to a type
+  mismatch.
+
+* Some cases of invalid constant folding of floating-point numbers involving NaN
+  and negative zero.
+
+* A bug in loop size inference could cause a size ascription on an outer
+  function parameter to be overwritten.
+
+* Potential deadlock in `multicore` and `ispc` backends for SOACs with no
+  iterations, under some circumstances.
+
+* A case where a `map` on the `reverse` of an array would invalidly put the
+  result in the memory of the input.
+
+* Short-circuiting of histograms.
+
+* Potential invalid results due to violation of C's strict aliasing rules.
+  Futhark-generated code may still contain more violations of strict aliasing.
+
+* A hole in the interaction between existential sizes and modules, where the
+  type checker would sometimes infer a nonsensical module type referencing names
+  that were not visible outside the module itself. These are now type errors.
+
+* Size parameters can no longer be instantiated with existential sizes.
+
+* Somewhat obscure bug in GPU code generation for histograms, in the
+  single-histogram case where the result has a non-row-major layout.
+
+* Gamma function in the Python backend would throw an exception instead of
+  returning NaN.
+
+* Python backend did not round signed remainder correctly.
+
+* Various fixes to the ISPC backend.
+
+* Various floating-point edge cases, of interest to people who care about the
+  sign of negative versus positive zero. Mostly serves to ensure that we
+  constant-fold the same way that C executes.
+
+* Array literals of `f16` values were miscompiled in some cases.
+
+* The compiler no longer crashes hard when a lexer error is encountered on
+  invalid string or character literals. (#2640)
+
+* Derivatives of the various `copysign` functions were wrong.
+
+* Holes of higher-order type could crash the compiler.
+
+* Fixes to handling of recursive higher-order functions in defunctionalisation.
+
+* Complex size expressions used inside a branch could be moved outside of the
+  branch, which could cause compiler crashes.
+
+* A function was in scope in its own (type) signature, which is not meaningful.
+
+* A mistake in bounds checking of backwards slices.
+
+* Various errors in the checking of range expressions.
+
+* `f16.f64` could be off by one bit.
+
+## [0.29.1]
+
+### Added
+
+* Better GPU code generation for reductions with very complicated operators.
+
+* Optimised internal book-keeping of GPU operations, resulting in lower static
+  memory usage for large programs.
+
+### Changed
+
+* The flattening attributes have changed somewhat. `#[sequential_inner]`
+  replaced by `#[flattening(only_outer)]`, and `#[flattening(only_inner)]` has
+  been renamed to `#[flattening(only_full)]`, which now also affects any nested
+  parallelism.
+
+### Fixed
+
+* Invalid memory expansion in some rare cases.
+
+* The ISPC backend would handle `f16` incorrectly in some cases.
+
+* Fixed a very rare out-of-bounds access in scans with array operands on GPU
+  backends.
+
+* Invalid handling of aliasing in flattening. (#2595)
+
+* Invalid short-circuiting could cause a compiler crash. (#2597)
+
+* Execution errors with array-operator scans with nonstandard tuning settings.
+
+* On GPU backends, a failing safety check in code fused with a scan could cause
+  barrier divergence or deadlocks.
+
+* On the `cuda` and `hip` backends, a failing safety check in a kernel with
+  barriers stopped only the failing thread rather than its whole thread block,
+  which could cause deadlocks.
+
+* On GPU backends, reductions and scans with operators that contain assertions
+  could cause barrier divergence.
+
+* On GPU and multicore backends, a failing operator in a `reduce_by_index` or
+  `hist` that is implemented with locks could leave a lock held, causing a
+  deadlock.
+
+## [0.28.2]
+
+### Added
+
+* `io.savevalue` for writing a value to a file in the binary data format.
+
+* Better detection of host OOM, although still unreliable on systems with
+  overcommit.
+
+* With GPU backends, unstructured copies are now sometimes a lot faster, as the
+  run-time now dynamically tries to choose the best copying order.
 
 ### Fixed
 
@@ -25,6 +220,32 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 * Signed division by -1 is now properly defined.
 
 * A compiler crash when unifying parametric module types. (#2581)
+
+* Invalid simplification of indexes could lead to compiler crash.
+
+* Multicore backend contexts would become unusuable after the first failure.
+
+* Partial arithmetic operations accessed through prelude modules (like `i32./`)
+  lacked safety checks.
+
+* `u16.f16`, `u16.f32`, and `u16.f64` was defective in the interpreter.
+
+* Various cases where generated C code might exhibit undefined behaviour.
+
+* Various compiler crashes (#2588, #2587, #2586).
+
+* An invalid simplification that could lead to incorrect results (#2585).
+
+* Various fixes to binary input validation.
+
+* Handling of unsigned integer exponents in the interpreter.
+
+* Bitshift operators are now fully defined, with masking of problematic shift
+  amounts.
+
+* `f16.sgn` was missing on some targets.
+
+* Various obscure floating-point errors in the `ispc` backend.
 
 ## [0.28.1]
 

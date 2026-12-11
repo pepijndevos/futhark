@@ -15,8 +15,10 @@ module Futhark.CodeGen.ImpGen.GPU.Base
     Target (..),
     KernelEnv (..),
     blockReduce,
+    warpLocal,
     blockScan,
     blockLoop,
+    peeledKernelLoop,
     isActive,
     sKernel,
     sKernelThread,
@@ -30,7 +32,7 @@ module Futhark.CodeGen.ImpGen.GPU.Base
     blockCoverSpace,
     fenceForArrays,
     updateAcc,
-    genZeroes,
+    bookkeepingArray,
     isPrimParam,
     kernelConstToExp,
     getSize,
@@ -68,7 +70,7 @@ import Prelude hiding (quot, rem)
 -- of the kernels code is the same, there are some cases where we
 -- generate special code based on the ultimate low-level API we are
 -- targeting.
-data Target = CUDA | OpenCL | HIP
+data Target = CUDA | OpenCL | HIP | Metal
 
 -- | Information about the locks available for accumulators.
 data Locks = Locks
@@ -84,6 +86,7 @@ data HostEnv = HostEnv
 
 data KernelEnv = KernelEnv
   { kernelAtomics :: AtomicBinOp,
+    kernelTarget :: Target,
     kernelConstants :: KernelConstants,
     kernelLocks :: M.Map VName Locks
   }
@@ -105,9 +108,10 @@ data KernelConstants = KernelConstants
     -- | A mapping from dimensions of nested SegOps to already
     -- computed local thread IDs.  Only valid in non-virtualised case.
     kernelLocalIdMap :: M.Map [SubExp] [Imp.TExp Int32],
-    -- | Mapping from dimensions of nested SegOps to how many
-    -- iterations the virtualisation loop needs.
-    kernelChunkItersMap :: M.Map [SubExp] (Imp.TExp Int32)
+    -- | Mapping from dimensions of nested SegOps to how many full block-sized
+    -- chunks the virtualisation loop has; see 'peeledKernelLoop'. Constant dimensions
+    -- are not included.
+    kernelFullChunksMap :: M.Map [SubExp] (Imp.TExp Int32)
   }
 
 kernelGlobalThreadId, kernelLocalThreadId, kernelBlockId :: KernelConstants -> Imp.TExp Int32
@@ -178,15 +182,16 @@ updateAcc safety acc is vs = sComment "UpdateAcc" $ do
             Nothing ->
               error $ "Missing locks for " ++ prettyString acc
 
--- | Generate a constant device array of 32-bit integer zeroes with
--- the given number of elements.  Initialised with a replicate.
-genZeroes :: Name -> Int -> CallKernelGen VName
-genZeroes desc n = genConstants $ do
-  counters_mem <- sAlloc (desc <> "_mem") (4 * fromIntegral n) (Space "device")
-  let shape = Shape [intConst Int64 (fromIntegral n)]
-  counters <- sArrayInMem desc int32 shape counters_mem
-  sReplicate counters $ intConst Int32 0
-  pure (namesFromList [counters_mem], counters)
+-- | Retrieve a bookkeeping array.
+bookkeepingArray :: Imp.Bookkeeping -> CallKernelGen VName
+bookkeepingArray b = do
+  mem <- sDeclareMem (desc <> "_mem") (Space "device")
+  sOp $ Imp.GetBookkeeping mem b
+  sArrayInMem desc int32 (Shape [intConst Int64 $ Imp.bookkeepingSize b]) mem
+  where
+    desc = case b of
+      Imp.BookkeepingCounters -> "counters"
+      Imp.BookkeepingLocks -> "locks"
 
 compileThreadExp :: ExpCompiler GPUMem KernelEnv Imp.KernelOp
 compileThreadExp (Pat [pe]) (BasicOp (Opaque _ se)) =
@@ -224,6 +229,28 @@ kernelLoop tid num_threads n f =
           i <- dPrimVE "i" $ chunk_i * num_threads + tid
           sWhen (i .<. n) $ f i
 
+-- | @peeledKernelLoop tid num_threads num_full_chunks n f@ invokes @f@ on the
+-- iterations @tid@, @tid+num_threads@, and so on, below @n@, where
+-- @num_full_chunks@ must be @n `quot` num_threads@. Only the final partial
+-- chunk is bounds checked, so the body is generated twice; see Note [Peeled
+-- block loops]. The body must contain thread-level code.
+peeledKernelLoop ::
+  (IntExp t) =>
+  Imp.TExp t ->
+  Imp.TExp t ->
+  Imp.TExp t ->
+  Imp.TExp t ->
+  (Imp.TExp t -> InKernelGen ()) ->
+  InKernelGen ()
+peeledKernelLoop tid num_threads num_full_chunks n f =
+  localOps threadOperations $ do
+    sFor "chunk_i" num_full_chunks $ \chunk_i ->
+      f =<< dPrimVE "i" (sMinAs (chunk_i * num_threads + tid) (n - 1))
+    i <- dPrimVE "i" $ num_full_chunks * num_threads + tid
+    sWhen (i .<. n) $ f i
+  where
+    sMinAs x y = TPrimExp $ BinOpExp (SMin $ expIntType x) (untyped x) (untyped y)
+
 -- | Assign iterations of a for-loop to threads in the threadblock.  The
 -- passed-in function is invoked with the (symbolic) iteration.  For
 -- multidimensional loops, use 'blockCoverSpace'.
@@ -234,11 +261,13 @@ blockLoop ::
   InKernelGen ()
 blockLoop n f = do
   constants <- kernelConstants <$> askEnv
-  kernelLoop
-    (kernelLocalThreadId constants `sExtAs` n)
-    (kernelBlockSize constants `sExtAs` n)
-    n
-    f
+  let tid = kernelLocalThreadId constants `sExtAs` n
+      num_threads = kernelBlockSize constants `sExtAs` n
+  if n == num_threads
+    then localOps threadOperations $ f tid
+    else do
+      num_full_chunks <- dPrimVE "num_full_chunks" $ n `quot` num_threads
+      peeledKernelLoop tid num_threads num_full_chunks n f
 
 -- | Iterate collectively though a multidimensional space, such that
 -- all threads in the block participate.  The passed-in function is
@@ -299,6 +328,21 @@ kernelConstToExp = traverse f
       emit $ Imp.GetUserParam v name $ isInt64 def'
       pure v
 
+-- | Run code where threads within a warp communicate directly through shared
+-- memory. On OpenCL we rely on lockstep execution make all memory accesses
+-- volatile; on CUDA and HIP we explicitly synchronise the warp afterwards with
+-- 'Imp.WarpSync'. Like a barrier, this must be reached by all threads of the
+-- warp.
+warpLocal :: InKernelGen () -> InKernelGen ()
+warpLocal m = do
+  target <- kernelTarget <$> askEnv
+  case target of
+    OpenCL -> everythingVolatile m
+    CUDA -> m >> sOp Imp.WarpSync
+    HIP -> m >> sOp Imp.WarpSync
+    -- The lockstep width is 1, so there is nothing to synchronise.
+    Metal -> everythingVolatile m
+
 inChunkScan ::
   KernelConstants ->
   Maybe (Imp.TExp Int32 -> Imp.TExp Int32 -> Imp.TExp Bool) ->
@@ -307,18 +351,17 @@ inChunkScan ::
   Imp.TExp Int32 ->
   Imp.TExp Bool ->
   [VName] ->
-  InKernelGen () ->
+  Imp.Fence ->
   Lambda GPUMem ->
   InKernelGen ()
-inChunkScan constants seg_flag arrs_full_size lockstep_width block_size active arrs barrier scan_lam = everythingVolatile $ do
+inChunkScan constants seg_flag arrs_full_size lockstep_width block_size active arrs fence scan_lam = do
   skip_threads <- dPrim "skip_threads"
   let actual_params = lambdaParams scan_lam
       (x_params, y_params) =
         splitAt (length actual_params `div` 2) actual_params
       y_to_x =
         forM_ (zip x_params y_params) $ \(x, y) ->
-          when (isPrimParam x) $
-            copyDWIM (paramName x) [] (Var (paramName y)) []
+          copyDWIM (paramName x) [] (Var (paramName y)) []
 
   -- Set initial y values
   sComment "read input for in-block scan" $
@@ -351,10 +394,17 @@ inChunkScan constants seg_flag arrs_full_size lockstep_width block_size active a
               $ compileBody' x_params
               $ lambdaBody scan_lam
 
-      maybeBarrier =
-        sWhen
-          (lockstep_width .<=. tvExp skip_threads)
-          barrier
+      -- See Note [Failing block-level operators].
+      maybeBarrier
+        | may_fail = sOp $ Imp.ErrorSync fence mempty
+        | otherwise =
+            sWhen
+              (lockstep_width .<=. tvExp skip_threads)
+              barrier
+
+      warpLocal'
+        | may_fail = id
+        | otherwise = warpLocal
 
   sComment "in-block scan (hopefully no barriers needed)" $ do
     skip_threads <-- 1
@@ -362,13 +412,14 @@ inChunkScan constants seg_flag arrs_full_size lockstep_width block_size active a
       thread_active <-
         dPrimVE "thread_active" $ tvExp skip_threads .<=. in_block_id .&&. active
 
-      sWhen thread_active . sComment "read operands" $
-        zipWithM_ (readParam (sExt64 $ tvExp skip_threads)) x_params arrs
-      sComment "perform operation" $ op_to_x thread_active
+      warpLocal' $ do
+        sWhen thread_active . sComment "read operands" $
+          zipWithM_ (readParam (sExt64 $ tvExp skip_threads)) x_params arrs
+        sComment "perform operation" $ op_to_x thread_active
 
       maybeBarrier
 
-      sWhen thread_active . sComment "write result" $
+      warpLocal' . sWhen thread_active . sComment "write result" $
         sequence_ $
           zipWith3 writeResult x_params y_params arrs
 
@@ -381,9 +432,15 @@ inChunkScan constants seg_flag arrs_full_size lockstep_width block_size active a
     ltid32 = kernelLocalThreadId constants
     ltid = sExt64 ltid32
     array_scan = not $ all primType $ lambdaReturnType scan_lam
+    barrier = sOp $ Imp.Barrier fence
+    may_fail = bodyMayFail $ lambdaBody scan_lam
 
-    readInitial p arr =
+    readInitial p arr = do
       copyDWIMFix (paramName p) [] (Var arr) [ltid]
+      -- An array-typed element is also read @arrs_full_size@ elements along,
+      -- by 'readParam', so put it there too.
+      unless (isPrimParam p) $
+        copyDWIMFix arr [ltid + arrs_full_size] (Var arr) [ltid]
 
     readParam behind p arr
       | isPrimParam p =
@@ -392,10 +449,38 @@ inChunkScan constants seg_flag arrs_full_size lockstep_width block_size active a
           copyDWIMFix (paramName p) [] (Var arr) [ltid - behind + arrs_full_size]
 
     writeResult x y arr = do
-      when (isPrimParam x) $
-        copyDWIMFix arr [ltid] (Var $ paramName x) []
+      copyDWIMFix arr [ltid] (Var $ paramName x) []
+      unless (isPrimParam x) $
+        copyDWIMFix arr [ltid + arrs_full_size] (Var $ paramName x) []
       copyDWIM (paramName y) [] (Var $ paramName x) []
 
+-- | 'blockScan' splits the block into chunks of this size, which are scanned
+-- separately. The only requirement is that it should not be less than the
+-- square root of the block size. With 32, we will work on blocks of size 1024
+-- or smaller, which fits every device Troels has seen. Still, it would be nicer
+-- if it were a runtime parameter. Some day.
+blockScanChunkSize :: (Num a) => a
+blockScanChunkSize = 32
+
+-- | Scan the @w@ first elements of the given arrays, in place. @w@ must be at
+-- most the thread block size; you'll need to wrap this function in a loop if
+-- you want to scan larger arrays.
+--
+-- An array-typed element is kept twice: at index @i@, where the result is
+-- expected, and again at index @i + arrs_full_size@. It is the latter copy that
+-- a thread reads as its x operand, because the operator writes its result
+-- through its x parameter, which may well be the former. With @k@ chunks, the
+-- first @k@ elements are overwritten while computing the per-chunk carry-ins,
+-- so they are saved at indexes @arrs_full_size + k@ to @arrs_full_size + 2k@,
+-- whose copies are not needed by then. Only the @w@ first elements need be
+-- within the /shape/ of the arrays, but the indexes from @arrs_full_size@ to
+-- @arrs_full_size + w@ must also be backed by memory; see
+-- 'Futhark.CodeGen.ImpGen.GPU.Block.blockScanElems'.
+--
+-- The callers in "Futhark.CodeGen.ImpGen.GPU.SegScan.TwoPass" and
+-- "Futhark.CodeGen.ImpGen.GPU.SegRed" pass arrays whose elements /are/ the x
+-- and y parameters of the operator, so for them the copies that keep the two in
+-- step are redundant, but harmless.
 blockScan ::
   Maybe (Imp.TExp Int32 -> Imp.TExp Int32 -> Imp.TExp Bool) ->
   Imp.TExp Int64 ->
@@ -403,7 +488,7 @@ blockScan ::
   Lambda GPUMem ->
   [VName] ->
   InKernelGen ()
-blockScan seg_flag arrs_full_size w lam arrs = do
+blockScan seg_flag arrs_full_size w lam arrs = localOps threadOperations $ do
   constants <- kernelConstants <$> askEnv
   renamed_lam <- renameLambda lam
 
@@ -421,12 +506,7 @@ blockScan seg_flag arrs_full_size w lam arrs = do
   -- scanned separately. Typically, these chunks are at most the
   -- lockstep width, which enables barrier-free execution inside them.
   --
-  -- We hardcode the chunk size here. The only requirement is that it
-  -- should not be less than the square root of the block size. With
-  -- 32, we will work on blocks of size 1024 or smaller, which fits
-  -- every device Troels has seen. Still, it would be nicer if it were
-  -- a runtime parameter. Some day.
-  let chunk_size = 32
+  let chunk_size = blockScanChunkSize
       simd_width = kernelWaveSize constants
       chunk_id = ltid32 `quot` chunk_size
       in_chunk_id = ltid32 - chunk_id * chunk_size
@@ -439,19 +519,18 @@ blockScan seg_flag arrs_full_size w lam arrs = do
           chunk_size
           active
           arrs
-          barrier
+          barrier_fence
       array_scan = not $ all primType $ lambdaReturnType lam
-      barrier
-        | array_scan =
-            sOp $ Imp.Barrier Imp.FenceGlobal
-        | otherwise =
-            sOp $ Imp.Barrier fence
+      barrier_fence
+        | array_scan = Imp.FenceGlobal
+        | otherwise = fence
+      barrier = sOp $ Imp.Barrier barrier_fence
 
       errorsync
         | array_scan =
-            sOp $ Imp.ErrorSync Imp.FenceGlobal
+            sOp $ Imp.ErrorSync Imp.FenceGlobal mempty
         | otherwise =
-            sOp $ Imp.ErrorSync Imp.FenceLocal
+            sOp $ Imp.ErrorSync Imp.FenceLocal mempty
 
       writeBlockResult p arr =
         copyDWIMFix arr [sExt64 chunk_id] (Var $ paramName p) []
@@ -462,19 +541,24 @@ blockScan seg_flag arrs_full_size w lam arrs = do
   doInChunkScan seg_flag ltid_in_bounds lam
   barrier
 
+  -- With more than one chunk, the first 'num_chunks' elements are overwritten
+  -- by the chunk results, which are then scanned to produce the carry-ins.
+  num_chunks <- dPrimVE "num_chunks" $ sExt32 $ w `ceilDiv` blockScanChunkSize
   let is_first_block = chunk_id .==. 0
+      several_chunks = num_chunks .>. 1
+      scans_carries = several_chunks .&&. ltid32 .<. num_chunks
   when array_scan $ do
     sComment "save correct values for first block" $
-      sWhen is_first_block $
+      sWhen scans_carries $
         forM_ (zip x_params arrs) $ \(x, arr) ->
           unless (isPrimParam x) $
-            copyDWIMFix arr [arrs_full_size + sExt64 chunk_size + ltid] (Var $ paramName x) []
+            copyDWIMFix arr [arrs_full_size + sExt64 num_chunks + ltid] (Var $ paramName x) []
 
     barrier
 
   let last_in_block = in_chunk_id .==. chunk_size - 1
   sComment "last thread of block 'i' writes its result to offset 'i'" $
-    sWhen (last_in_block .&&. ltid_in_bounds) $
+    sWhen (several_chunks .&&. last_in_block .&&. ltid_in_bounds) $
       everythingVolatile $
         zipWithM_ writeBlockResult x_params arrs
 
@@ -486,20 +570,20 @@ blockScan seg_flag arrs_full_size w lam arrs = do
           flag_true (from * chunk_size + chunk_size - 1) (to * chunk_size + chunk_size - 1)
   sComment
     "scan the first block, after which offset 'i' contains carry-in for block 'i+1'"
-    $ doInChunkScan first_block_seg_flag (is_first_block .&&. ltid_in_bounds) renamed_lam
+    $ doInChunkScan first_block_seg_flag scans_carries renamed_lam
 
   errorsync
 
   when array_scan $ do
     sComment "move correct values for first block back a block" $
-      sWhen is_first_block $
+      sWhen scans_carries $
         forM_ (zip x_params arrs) $ \(x, arr) ->
           unless (isPrimParam x) $
             copyDWIMFix
               arr
               [arrs_full_size + ltid]
               (Var arr)
-              [arrs_full_size + sExt64 chunk_size + ltid]
+              [arrs_full_size + sExt64 num_chunks + ltid]
 
     barrier
 
@@ -525,8 +609,7 @@ blockScan seg_flag arrs_full_size w lam arrs = do
 
       write_final_result =
         forM_ (zip x_params arrs) $ \(p, arr) ->
-          when (isPrimParam p) $
-            copyDWIMFix arr [ltid] (Var $ paramName p) []
+          copyDWIMFix arr [ltid] (Var $ paramName p) []
 
   sComment "carry-in for every block except the first" $
     localOps threadOperations $ do
@@ -534,17 +617,20 @@ blockScan seg_flag arrs_full_size w lam arrs = do
       sComment "perform operation" op_to_x
       sComment "write final result" $ sUnless no_carry_in write_final_result
 
-  barrier
+  -- See Note [Failing block-level operators].
+  sOp $ Imp.ErrorSync barrier_fence mempty
 
   sComment "restore correct values for first block" $
-    sWhen (is_first_block .&&. ltid_in_bounds) $
-      forM_ (zip3 x_params y_params arrs) $ \(x, y, arr) ->
+    sWhen scans_carries $
+      forM_ (zip3 x_params y_params arrs) $ \(_x, y, arr) ->
         if isPrimParam y
           then copyDWIMFix arr [ltid] (Var $ paramName y) []
-          else copyDWIMFix (paramName x) [] (Var arr) [arrs_full_size + ltid]
+          else copyDWIMFix arr [ltid] (Var arr) [arrs_full_size + ltid]
 
   barrier
 
+-- | Reduce the @w@ first elements of the given arrays, leaving the result in
+-- element zero of each. The others are clobbered.
 blockReduce ::
   Imp.TExp Int32 ->
   Lambda GPUMem ->
@@ -564,26 +650,18 @@ blockReduceWithOffset offset w lam arrs = do
   constants <- kernelConstants <$> askEnv
 
   let local_tid = kernelLocalThreadId constants
-
-      barrier
-        | all primType $ lambdaReturnType lam = sOp $ Imp.Barrier Imp.FenceLocal
-        | otherwise = sOp $ Imp.Barrier Imp.FenceGlobal
+      may_fail = bodyMayFail $ lambdaBody lam
 
       errorsync
-        | all primType $ lambdaReturnType lam = sOp $ Imp.ErrorSync Imp.FenceLocal
-        | otherwise = sOp $ Imp.ErrorSync Imp.FenceGlobal
+        | all primType $ lambdaReturnType lam = sOp $ Imp.ErrorSync Imp.FenceLocal mempty
+        | otherwise = sOp $ Imp.ErrorSync Imp.FenceGlobal mempty
 
       readReduceArgument param arr = do
         let i = local_tid + tvExp offset
         copyDWIMFix (paramName param) [] (Var arr) [sExt64 i]
 
       writeReduceOpResult param arr =
-        when (isPrimParam param) $
-          copyDWIMFix arr [sExt64 local_tid] (Var $ paramName param) []
-
-      writeArrayOpResult param arr =
-        unless (isPrimParam param) $
-          copyDWIMFix arr [sExt64 local_tid] (Var $ paramName param) []
+        copyDWIMFix arr [sExt64 local_tid] (Var $ paramName param) []
 
   let (reduce_acc_params, reduce_arr_params) =
         splitAt (length arrs) $ lambdaParams lam
@@ -605,9 +683,11 @@ blockReduceWithOffset offset w lam arrs = do
             lambdaBody lam
         sComment "write result of operation" $
           zipWithM_ writeReduceOpResult reduce_acc_params arrs
-      in_wave_reduce = everythingVolatile do_reduce
 
-      wave_size = kernelWaveSize constants
+      -- See Note [Failing block-level operators].
+      wave_size
+        | may_fail = 1
+        | otherwise = kernelWaveSize constants
       tblock_size = kernelBlockSize constants
       wave_id = local_tid `quot` wave_size
       in_wave_id = local_tid - wave_id * wave_size
@@ -621,9 +701,10 @@ blockReduceWithOffset offset w lam arrs = do
       in_wave_reductions = do
         offset <-- (1 :: Imp.TExp Int32)
         sWhile doing_in_wave_reductions $ do
-          sWhen
-            (arg_in_bounds .&&. apply_in_in_wave_iteration)
-            in_wave_reduce
+          warpLocal $
+            sWhen
+              (arg_in_bounds .&&. apply_in_in_wave_iteration)
+              do_reduce
           offset <-- tvExp offset * 2
 
       doing_cross_wave_reductions =
@@ -636,20 +717,14 @@ blockReduceWithOffset offset w lam arrs = do
         arg_in_bounds .&&. is_first_thread_in_wave .&&. wave_not_skipped
       cross_wave_reductions =
         sWhile doing_cross_wave_reductions $ do
-          barrier
           offset <-- tvExp skip_waves * wave_size
           sWhen apply_in_cross_wave_iteration do_reduce
+          errorsync
           skip_waves <-- tvExp skip_waves * 2
 
-  in_wave_reductions
-  cross_wave_reductions
+  unless may_fail in_wave_reductions
   errorsync
-
-  unless (all isPrimParam reduce_acc_params) $
-    sComment "Copy array-typed operands to result array" $
-      sWhen (local_tid .==. 0) $
-        localOps threadOperations $
-          zipWithM_ writeArrayOpResult reduce_acc_params arrs
+  cross_wave_reductions
 
 compileThreadOp :: OpCompiler GPUMem KernelEnv Imp.KernelOp
 compileThreadOp pat (Alloc size space) =
@@ -716,6 +791,17 @@ type AtomicBinOp =
   BinOp ->
   Maybe (VName -> VName -> Count Imp.Elements (Imp.TExp Int64) -> Imp.Exp -> Imp.AtomicOp)
 
+-- | Can values of this type be updated with atomic compare-and-swap?
+-- Smaller types than 32 bits are emulated with 32-bit
+-- compare-and-swap.  We assume that 64-bit compare-and-swap is
+-- available if 64-bit atomic addition is, which is not the case for
+-- Metal.
+casSupported :: AtomicBinOp -> PrimType -> Bool
+casSupported atomicBinOp t =
+  case primBitSize t of
+    64 -> isJust $ atomicBinOp $ Add Int64 OverflowUndef
+    bits -> bits `elem` [8, 16, 32]
+
 -- | Do an atomic update corresponding to a binary operator lambda.
 atomicUpdateLocking ::
   AtomicBinOp ->
@@ -723,7 +809,7 @@ atomicUpdateLocking ::
   AtomicUpdate GPUMem KernelEnv
 atomicUpdateLocking atomicBinOp lam
   | Just ops_and_ts <- lamIsBinOp lam,
-    all (\(_, t, _, _) -> primBitSize t `elem` [8, 16, 32, 64]) ops_and_ts =
+    all (\(op, t, _, _) -> isJust (atomicBinOp op) || casSupported atomicBinOp t) ops_and_ts =
       primOrCas ops_and_ts $ \space arrs bucket ->
         -- If the operator is a vectorised binary operator on single values, we
         -- can use a particularly efficient implementation. If the operator has
@@ -759,10 +845,10 @@ atomicUpdateLocking atomicBinOp lam
 
 -- If the operator functions purely on single single values, we can use an
 -- implementation based on CAS, no matter what the operator does.
-atomicUpdateLocking _ op
+atomicUpdateLocking atomicBinOp op
   | [Prim t] <- lambdaReturnType op,
     [xp, _] <- lambdaParams op,
-    primBitSize t `elem` [8, 16, 32, 64] = AtomicCAS $ \space [arr] bucket -> do
+    casSupported atomicBinOp t = AtomicCAS $ \space [arr] bucket -> do
       old <- dPrimS "old" t
       atomicUpdateCAS space t arr old bucket (paramName xp) $
         compileBody' [xp] (lambdaBody op)
@@ -848,8 +934,11 @@ atomicUpdateLocking _ op = AtomicLocking $ \locking space arrs bucket -> do
       acquire_fence
       dLParams acc_params
       bind_acc_params
-      op_body
-      do_hist
+      -- A thread whose operator fails must still release the lock, or other
+      -- threads would wait for it forever.
+      update <- collect $ op_body >> do_hist
+      on_failure <- collect release_lock
+      emit $ Imp.OnFailure update on_failure
       release_lock
       break_loop
   where
@@ -989,7 +1078,7 @@ kernelInitialisationSimple num_tblocks tblock_size = do
             kernelNumThreads = sExt32 (tblock_size' * num_tblocks'),
             kernelWaveSize = Imp.le32 wave_size,
             kernelLocalIdMap = mempty,
-            kernelChunkItersMap = mempty
+            kernelFullChunksMap = mempty
           }
 
   let set_constants = do
@@ -1079,7 +1168,7 @@ simpleKernelConstants kernel_size desc = do
             kernelNumThreads = sExt32 (tblock_size' * num_tblocks'),
             kernelWaveSize = 0,
             kernelLocalIdMap = mempty,
-            kernelChunkItersMap = mempty
+            kernelFullChunksMap = mempty
           }
 
       wrapKernel m = do
@@ -1126,7 +1215,7 @@ virtualiseBlocks SegVirt required_blocks m = do
         (tvExp phys_tblock_id + i * sExt32 (kernelNumBlocks constants))
     -- Make sure the virtual block is actually done before we let
     -- another virtual block have its way with it.
-    sOp $ Imp.ErrorSync Imp.FenceGlobal
+    sOp $ Imp.ErrorSync Imp.FenceGlobal mempty
 virtualiseBlocks _ _ m =
   m . tvExp . kernelBlockIdVar . kernelConstants =<< askEnv
 
@@ -1224,8 +1313,8 @@ sKernelOp ::
   InKernelGen () ->
   CallKernelGen ()
 sKernelOp attrs constants ops name m = do
-  HostEnv atomics _ locks <- askEnv
-  body <- makeAllMemoryGlobal $ subImpM_ (KernelEnv atomics constants locks) ops m
+  HostEnv atomics target locks <- askEnv
+  body <- makeAllMemoryGlobal $ subImpM_ (KernelEnv atomics target constants locks) ops m
   uses <- computeKernelUses body $ M.keys $ kAttrConstExps attrs
   tblock_size <- onBlockSize $ kernelBlockSize constants
   -- XXX: the provenance of the kernel itself is usually boring (it just points
@@ -1461,3 +1550,41 @@ compileThreadResult space pe (Returns _ _ what) = do
   copyDWIMFix (patElemName pe) is what []
 compileThreadResult _ _ TileReturns {} =
   compilerBugS "compileThreadResult: TileReturns unhandled."
+
+-- Note [Peeled block loops]
+--
+-- When the threads of a block cover an iteration space larger than the block
+-- (virtualised SegOps), each thread handles one iteration per block-sized
+-- chunk, and only the final chunk can be partial. A bounds check in every chunk
+-- keeps the kernel compiler from overlapping the memory accesses of consecutive
+-- chunks, which makes memory-bound loops considerably slower.
+-- 'peeledKernelLoop' therefore runs the full chunks without a check, and
+-- generates the body again for the final chunk, with a bounds check.
+--
+-- A bounds check also tells the kernel compiler that the iteration is in
+-- bounds, which lets it remove checks in the body that follow from it, such as
+-- those of accumulator updates, which likewise keep memory accesses from
+-- overlapping. To retain that information, the iteration is clamped to @n-1@ in
+-- the full chunks, which does not change its value. This is a bit of a hack,
+-- but it seems robust.
+--
+-- For the same reason, the number of full chunks should be computed in the
+-- kernel when it is a constant, rather than be passed in as a kernel argument,
+-- so that the kernel compiler can unroll the loop. This is why
+-- 'kernelFullChunksMap' does not contain constant dimensions.
+
+-- Note [Failing block-level operators]
+--
+-- Nothing prevents reduction/scan operators from having arbitrary assertions
+-- inside them, which is a bit complicated to handle due to the intricate
+-- synchronisation we perform during collective block-level reductions and
+-- scans.
+--
+-- The problem is that we implement failures by jumping to the next
+-- 'Imp.ErrorSync' in the program text, so no other barrier, nor the warp-level
+-- synchronisation of 'warpLocal', must occur in between (see "Bounds Checking
+-- on GPU", HLPP '20). In 'blockReduce' and 'blockScan', we handle operators
+-- that may fail ('bodyMayFail') by skipping the warp-level phase (which is just
+-- an optimisation anyway) and following each application with an
+-- 'Imp.ErrorSync' in the same iteration. For operators that cannot fail, an
+-- 'Imp.ErrorSync' is just a barrier.

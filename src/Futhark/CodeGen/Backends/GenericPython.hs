@@ -58,7 +58,7 @@ import Futhark.Compiler.Config (CompilerMode (..))
 import Futhark.IR.Prop (isBuiltInFunction, subExpVars)
 import Futhark.IR.Syntax.Core (Space (..))
 import Futhark.MonadFreshNames
-import Futhark.Util (zEncodeText)
+import Futhark.Util (chunks, showText, zEncodeText)
 import Futhark.Util.Pretty (prettyString, prettyText)
 import Language.Futhark.Primitive hiding (Bool)
 
@@ -516,15 +516,17 @@ compileProg mode class_name constructor imports defines ops userstate sync optio
         ToExecutable -> do
           let classinst = Assign (Var "self") $ simpleCall class_name []
           (entry_point_defs, entry_point_names, entry_points) <-
-            unzip3 . catMaybes <$> mapM (callEntryFun sync) funs
+            unzip3 . catMaybes <$> mapM (callEntryFun opaques sync) funs
           pure $
             parse_options_executable
               ++ ClassDef
                 ( Class class_name $
-                    Assign
-                      (Var "sizes")
-                      (Dict $ map paramAssign $ M.toList params)
-                      : map FunDef (constructor' : definitions)
+                    [ opaques_def,
+                      Assign
+                        (Var "sizes")
+                        (Dict $ map paramAssign $ M.toList params)
+                    ]
+                      <> map FunDef (constructor' : definitions)
                 )
               : classinst
               : map FunDef entry_point_defs
@@ -864,23 +866,19 @@ readInput decl@(Imp.TransparentValue (Imp.ArrayValue _ _ bt ept dims)) =
           "read_value"
           [String $ mconcat (replicate (length dims) "[]") <> type_name]
 
-printValue :: Imp.ExternalValue -> PyExp -> CompilerM op s [PyStmt]
+-- | A tuple is printed as its fields, one per line.
+printValue :: Imp.OpaqueTypes -> Imp.ExternalValue -> PyExp -> CompilerM op s [PyStmt]
+printValue types (Imp.OpaqueValue desc vds) e =
+  printOpaque types desc vds (Field e "data") 0
 -- We copy non-host arrays to the host before printing.  This is
 -- done in a hacky way - we assume the value has a .get()-method
 -- that returns an equivalent Numpy array.  This works for PyOpenCL,
 -- but we will probably need yet another plugin mechanism here in
 -- the future.
-printValue (Imp.OpaqueValue desc _) _ =
-  pure
-    [ Exp $
-        simpleCall
-          "sys.stdout.write"
-          [String $ "#<opaque " <> nameToText desc <> ">"]
-    ]
-printValue (Imp.TransparentValue (Imp.ArrayValue mem (Space _) bt ept shape)) e =
-  printValue (Imp.TransparentValue (Imp.ArrayValue mem DefaultSpace bt ept shape)) $
+printValue types (Imp.TransparentValue (Imp.ArrayValue mem (Space _) bt ept shape)) e =
+  printValue types (Imp.TransparentValue (Imp.ArrayValue mem DefaultSpace bt ept shape)) $
     simpleCall (prettyString e ++ ".get") []
-printValue (Imp.TransparentValue _) e =
+printValue _ (Imp.TransparentValue _) e =
   pure
     [ Exp $
         Call
@@ -890,6 +888,40 @@ printValue (Imp.TransparentValue _) e =
           ],
       Exp $ simpleCall "sys.stdout.write" [String "\n"]
     ]
+
+-- | Print an opaque value whose payload starts at the given offset in the given
+-- sequence. Opaque values other than tuples have no textual representation.
+printOpaque ::
+  Imp.OpaqueTypes ->
+  Name ->
+  [Imp.ValueDesc] ->
+  PyExp ->
+  Integer ->
+  CompilerM op s [PyStmt]
+printOpaque types desc vds payload offset
+  | Just (Imp.OpaqueRecord fields) <- fst <$> lookup desc ts,
+    map fst fields == zipWith const (map (nameFromText . showText) [0 :: Int ..]) fields =
+      let sizes = map payloadSize fields
+          offsets = scanl (+) offset $ map toInteger sizes
+       in concat <$> sequence (zipWith3 printField fields offsets $ chunks sizes vds)
+  | otherwise =
+      pure
+        [ Exp $
+            simpleCall
+              "sys.stdout.write"
+              [String $ "#<opaque " <> nameToText desc <> ">\n"]
+        ]
+  where
+    Imp.OpaqueTypes ts = types
+    payloadSize (_, Imp.TypeTransparent _) = 1
+    payloadSize (_, Imp.TypeOpaque s) =
+      length $ Imp.opaquePayload types $ Imp.lookupOpaqueType s types
+    printField (_, Imp.TypeOpaque s) field_offset field_vds =
+      printOpaque types s field_vds payload field_offset
+    printField (_, Imp.TypeTransparent _) field_offset [vd] =
+      printValue types (Imp.TransparentValue vd) $
+        Index payload (IdxExp $ Integer field_offset)
+    printField _ _ _ = error "printOpaque: field payload mismatch"
 
 prepareEntry ::
   Imp.EntryPoint ->
@@ -1007,11 +1039,12 @@ entryTypes (Imp.EntryPoint _ res args _doc) =
       prettyText o <> mconcat (replicate (length dims) "[]") <> readTypeEnum pt s
 
 callEntryFun ::
+  Imp.OpaqueTypes ->
   [PyStmt] ->
   (Name, Imp.Function op) ->
   CompilerM op s (Maybe (PyFunDef, T.Text, PyExp))
-callEntryFun _ (_, Imp.Function Nothing _ _ _ _) = pure Nothing
-callEntryFun pre_timing fun@(fname, Imp.Function (Just entry) _ _ _ _) = do
+callEntryFun _ _ (_, Imp.Function Nothing _ _ _ _) = pure Nothing
+callEntryFun types pre_timing fun@(fname, Imp.Function (Just entry) _ _ _ _) = do
   let Imp.EntryPoint ename _ decl_args _doc = entry
   (_, prepare_in, body_bin, _, res) <- prepareEntry entry fun
 
@@ -1032,7 +1065,7 @@ callEntryFun pre_timing fun@(fname, Imp.Function (Just entry) _ _ _ _) = do
           (simpleCall "range" [simpleCall "int" [Var "num_runs"]])
           do_run_with_timing
 
-  str_output <- uncurry printValue res
+  str_output <- uncurry (printValue types) res
 
   let fname' = "entry_" ++ T.unpack (escapeName fname)
 
@@ -1175,18 +1208,24 @@ compilePrimValue (FloatValue (Float16Value v))
       if v > 0 then Var "np.float16(np.inf)" else Var "np.float16(-np.inf)"
   | isNaN v =
       Var "np.float16(np.nan)"
+  | isNegativeZero v =
+      Var "np.float16(-0.0)"
   | otherwise = simpleCall "np.float16" [Float $ fromRational $ toRational v]
 compilePrimValue (FloatValue (Float32Value v))
   | isInfinite v =
       if v > 0 then Var "np.float32(np.inf)" else Var "np.float32(-np.inf)"
   | isNaN v =
       Var "np.float32(np.nan)"
+  | isNegativeZero v =
+      Var "np.float32(-0.0)"
   | otherwise = simpleCall "np.float32" [Float $ fromRational $ toRational v]
 compilePrimValue (FloatValue (Float64Value v))
   | isInfinite v =
       if v > 0 then Var "np.inf" else Var "-np.inf"
   | isNaN v =
       Var "np.float64(np.nan)"
+  | isNegativeZero v =
+      Var "np.float64(-0.0)"
   | otherwise = simpleCall "np.float64" [Float $ fromRational $ toRational v]
 compilePrimValue (BoolValue v) = Bool v
 compilePrimValue UnitValue = Var "np.byte(0)"
@@ -1214,7 +1253,6 @@ compilePrimExp f (Imp.BinOpExp op x y) = do
     Xor {} -> simple "^"
     And {} -> simple "&"
     Or {} -> simple "|"
-    Shl {} -> simple "<<"
     LogAnd {} -> simple "and"
     LogOr {} -> simple "or"
     _ -> pure $ simpleCall (prettyString op) [x', y']
@@ -1356,6 +1394,10 @@ compileCode (Imp.While cond body) = do
   cond' <- compileExp $ Imp.untyped cond
   body' <- collect $ compileCode body
   stm $ While cond' body'
+compileCode (Imp.OnFailure body handler) = do
+  body' <- collect $ compileCode body
+  handler' <- collect $ compileCode handler
+  stm $ Try body' [Catch (Var "Exception") $ handler' ++ [Raise $ Var "e"]]
 compileCode (Imp.For i bound body) = do
   bound' <- compileExp bound
   let i' = compileName i

@@ -94,7 +94,7 @@ checkDec ::
 checkDec files src env name d =
   second (fmap massage) $
     runTypeM env files' name src $ do
-      (env', d') <- checkOneDec d
+      (_, env', d') <- checkOneDec d
       pure (env' <> env, d')
   where
     massage ((env', d'), src') =
@@ -152,7 +152,8 @@ envWithImports imports env =
 checkProgM :: UncheckedProg -> TypeM FileModule
 checkProgM (Prog doc decs) = do
   checkForDuplicateDecs decs
-  ((env, decs', full_env), abs) <- collectTySet $ checkDecs decs
+  (_, env, decs', full_env) <- checkDecs decs
+  abs <- getTySet
   pure (FileModule abs env (Prog doc decs') full_env)
 
 dupDefinitionError ::
@@ -216,8 +217,8 @@ checkTypeDecl ::
   UncheckedTypeExp ->
   TypeM ([VName], TypeExp Exp VName, StructType, Liftedness)
 checkTypeDecl te = do
-  (te', svars, RetType dims st, l) <- checkTypeExp checkSizeExp =<< resolveTypeExp te
-  pure (svars ++ dims, te', toStruct st, l)
+  (te', svars, anon, RetType dims st, l) <- checkTypeExp checkSizeExp =<< resolveTypeExp te
+  pure (svars ++ anon ++ dims, te', toStruct st, l)
 
 -- In this function, after the recursion, we add the Env of the
 -- current Spec *after* the one that is returned from the recursive
@@ -332,9 +333,9 @@ checkModTypeExp (ModTypeSpecs specs loc) = do
 checkModTypeExp (ModTypeWith s (TypeRef tname ps te trloc) loc) = do
   (s_abs, s_env, s') <- checkModTypeExpToEnv s
   resolveTypeParams ps $ \ps' -> do
-    (ext, te', te_t, _) <- bindingTypeParams ps' $ checkTypeDecl te
+    (ext, te', te_t, te_l) <- bindingTypeParams ps' $ checkTypeDecl te
     (tname', s_abs', s_env') <-
-      refineEnv loc s_abs s_env tname ps' $ RetType ext te_t
+      refineEnv loc s_abs s_env tname ps' te_l $ RetType ext te_t
     pure (MTy s_abs' $ ModEnv s_env', ModTypeWith s' (TypeRef tname' ps' te' trloc) loc)
 checkModTypeExp (ModTypeArrow maybe_pname e1 e2 loc) = do
   (MTy s_abs e1_mod, e1') <- checkModTypeExp e1
@@ -381,9 +382,9 @@ checkOneModExp (ModParens e loc) = do
   pure (mty, ModParens e' loc)
 checkOneModExp (ModDecs decs loc) = do
   checkForDuplicateDecs decs
-  ((env, decs', _), abstypes) <- collectTySet $ checkDecs decs
+  (abs, env, decs', _) <- checkDecs decs
   pure
-    ( MTy abstypes $ ModEnv env,
+    ( MTy abs $ ModEnv env,
       ModDecs decs' loc
     )
 checkOneModExp (ModVar v loc) = do
@@ -405,9 +406,9 @@ checkOneModExp (ModApply f e NoInfo NoInfo loc) = do
   case mtyMod f_mty of
     ModFun functor -> do
       (e_mty, e') <- checkOneModExp e
-      (mty, psubsts, rsubsts) <- applyFunctor (locOf loc) functor e_mty
+      (MTy r_abs r_mod, psubsts, rsubsts) <- applyFunctor (locOf loc) functor e_mty
       pure
-        ( mty,
+        ( MTy (mtyAbs f_mty <> mtyAbs e_mty <> r_abs) r_mod,
           ModApply f' e' (Info psubsts) (Info rsubsts) loc
         )
     _ ->
@@ -422,17 +423,18 @@ checkOneModExp (ModLambda param maybe_fsig_e body_e loc) =
   withModParam param $ \param' param_abs param_mod -> do
     (maybe_fsig_e', body_e', mty) <-
       checkModBody (fst <$> maybe_fsig_e) body_e loc
+    checkExpressible loc $ mtyMod mty
     pure
       ( MTy mempty $ ModFun $ FunModType param_abs param_mod mty,
         ModLambda param' maybe_fsig_e' body_e' loc
       )
 
-checkOneModExpToEnv :: ModExpBase NoInfo Name -> TypeM (Env, ModExpBase Info VName)
+checkOneModExpToEnv :: ModExpBase NoInfo Name -> TypeM (TySet, Env, ModExpBase Info VName)
 checkOneModExpToEnv e = do
   (MTy abs mod, e') <- checkOneModExp e
   addTySet abs
   case mod of
-    ModEnv env -> pure (env, e')
+    ModEnv env -> pure (abs, env, e')
     ModFun {} -> unappliedFunctor $ srclocOf e
 
 withModParam ::
@@ -484,13 +486,32 @@ checkModBody maybe_fsig_e body_e loc = enteringModule $ do
           fsig_mty
         )
 
-checkModBind :: ModBindBase NoInfo Name -> TypeM (Env, ModBindBase Info VName)
+-- | The type of a parametric module's body must be syntactically expressible as
+-- a module type.
+checkExpressible :: SrcLoc -> Mod -> TypeM ()
+checkExpressible loc mod = do
+  outer <- askEnv
+  case hiddenSizeRefs outer mod of
+    [] -> pure ()
+    (spec, x) : _ ->
+      typeError loc mempty $
+        "The body of this parametric module defines"
+          </> indent 2 spec
+          </> "where the size"
+          <+> dquotes (prettyName x)
+          <+> "is not visible outside the module."
+          </> "Hint:"
+          <+> align
+            (textwrap "use a size coercion (:>) to a size that is visible, or bind the size in a non-local definition.")
+
+checkModBind :: ModBindBase NoInfo Name -> TypeM (TySet, Env, ModBindBase Info VName)
 checkModBind (ModBind name [] maybe_fsig_e e doc loc) = do
   (maybe_fsig_e', e', mty) <- checkModBody (fst <$> maybe_fsig_e) e loc
   bindSpaced1 Term name loc $ \name' -> do
     usedName name'
     pure
-      ( mempty
+      ( mtyAbs mty,
+        mempty
           { envModTable = M.singleton name' $ mtyMod mty,
             envNameMap = M.singleton (Term, name) $ qualName name'
           },
@@ -502,6 +523,7 @@ checkModBind (ModBind name (p : ps) maybe_fsig_e body_e doc loc) = do
       withModParams ps $ \params_stuff -> do
         let (ps', ps_abs, ps_mod) = unzip3 params_stuff
         (maybe_fsig_e', body_e', mty) <- checkModBody (fst <$> maybe_fsig_e) body_e loc
+        checkExpressible loc $ mtyMod mty
         let addParam (x, y) mty' = MTy mempty $ ModFun $ FunModType x y mty'
         pure
           ( p' : ps',
@@ -512,7 +534,8 @@ checkModBind (ModBind name (p : ps) maybe_fsig_e body_e doc loc) = do
   bindSpaced1 Term name loc $ \name' -> do
     usedName name'
     pure
-      ( mempty
+      ( mempty,
+        mempty
           { envModTable =
               M.singleton name' $ ModFun funsig,
             envNameMap =
@@ -547,18 +570,18 @@ checkTypeBind ::
   TypeM (Env, TypeBindBase Info VName)
 checkTypeBind (TypeBind name l tps te NoInfo doc loc) =
   resolveTypeParams tps $ \tps' -> do
-    (te', svars, RetType dims t, l') <-
+    (te', svars, anon, RetType dims t, l') <-
       bindingTypeParams tps' $ checkTypeExp checkSizeExp =<< resolveTypeExp te
 
     let (witnessed, _) = determineSizeWitnesses $ toStruct t
-    case L.find (`S.notMember` witnessed) svars of
+    case L.find (`S.notMember` witnessed) (svars ++ anon) of
       Just _ ->
         typeError (locOf te) mempty . withIndexLink "anonymous-nonconstructive" $
           "Type abbreviation contains an anonymous size not used constructively as an array size."
       Nothing ->
         pure ()
 
-    let elab_t = RetType (svars ++ dims) $ toStruct t
+    let elab_t = RetType (svars ++ anon ++ dims) $ toStruct t
 
     let used_dims = fvVars $ freeInType t
     case filter ((`S.notMember` used_dims) . typeParamName) $
@@ -580,7 +603,7 @@ checkTypeBind (TypeBind name l tps te NoInfo doc loc) =
               "Non-size-lifted type abbreviations may not contain size-lifted types."
                 </> "Hint: consider using 'type~'."
       (Unlifted, _)
-        | not $ null $ svars ++ dims ->
+        | not $ null $ retDims elab_t ->
             typeError loc mempty $
               "Non-lifted type abbreviations may not use existential sizes in their definition."
                 </> "Hint: use 'type~' or add size parameters to"
@@ -713,38 +736,43 @@ checkValBind vb = do
       vb'
     )
 
-checkOneDec :: DecBase NoInfo Name -> TypeM (Env, DecBase Info VName)
+-- | Also returns the abstract types the declaration creates, which are
+-- existentially quantified in the module type of an enclosing module
+-- expression. Abstract types merely brought into scope, such as by an import or
+-- by a module type declaration, are not included.
+checkOneDec :: DecBase NoInfo Name -> TypeM (TySet, Env, DecBase Info VName)
 checkOneDec (ModDec struct) = do
-  (modenv, struct') <- checkModBind struct
-  pure (modenv, ModDec struct')
+  (abs, modenv, struct') <- checkModBind struct
+  pure (abs, modenv, ModDec struct')
 checkOneDec (ModTypeDec sig) = do
   (sigenv, sig') <- checkModTypeBind sig
-  pure (sigenv, ModTypeDec sig')
+  pure (mempty, sigenv, ModTypeDec sig')
 checkOneDec (TypeDec tdec) = do
   (tenv, tdec') <- checkTypeBind tdec
-  pure (tenv, TypeDec tdec')
+  pure (mempty, tenv, TypeDec tdec')
 checkOneDec (OpenDec x loc) = do
-  (x_env, x') <- checkOneModExpToEnv x
-  pure (x_env, OpenDec x' loc)
+  (abs, x_env, x') <- checkOneModExpToEnv x
+  pure (abs, x_env, OpenDec x' loc)
 checkOneDec (LocalDec d loc) = do
-  (env, d') <- checkOneDec d
-  pure (env, LocalDec d' loc)
+  (abs, env, d') <- checkOneDec d
+  pure (abs, env, LocalDec d' loc)
 checkOneDec (ImportDec name NoInfo loc) = do
   (name', env) <- lookupImport loc name
   when (isBuiltin name) $
     typeError loc mempty $
       pretty name <+> "may not be explicitly imported."
-  pure (env, ImportDec name (Info name') loc)
+  pure (mempty, env, ImportDec name (Info name') loc)
 checkOneDec (ValDec vb) = do
   (env, vb') <- checkValBind vb
-  pure (env, ValDec vb')
+  pure (mempty, env, ValDec vb')
 
-checkDecs :: [DecBase NoInfo Name] -> TypeM (Env, [DecBase Info VName], Env)
+checkDecs :: [DecBase NoInfo Name] -> TypeM (TySet, Env, [DecBase Info VName], Env)
 checkDecs (d : ds) = do
-  (d_env, d') <- checkOneDec d
-  (ds_env, ds', full_env) <- localEnv d_env $ checkDecs ds
+  (d_abs, d_env, d') <- checkOneDec d
+  (ds_abs, ds_env, ds', full_env) <- localEnv d_env $ checkDecs ds
   pure
-    ( case d' of
+    ( d_abs <> ds_abs,
+      case d' of
         LocalDec {} -> ds_env
         ImportDec {} -> ds_env
         _ -> ds_env <> d_env,
@@ -753,4 +781,4 @@ checkDecs (d : ds) = do
     )
 checkDecs [] = do
   full_env <- askEnv
-  pure (mempty, [], full_env)
+  pure (mempty, mempty, [], full_env)

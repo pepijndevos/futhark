@@ -64,6 +64,7 @@ compileFun get_constants extra (fname, func) = inNewFunction $ do
     body' <- collect $ compileFunBody out_ptrs outputs body
     decl_mem <- declAllocatedMem
     free_mem <- freeAllocatedMem
+    error_label <- errorLabel
     let futhark_function =
           C.DeclSpec [] [C.EscTypeQual "FUTHARK_FUN_ATTR" mempty] (C.Tint Nothing mempty) mempty
 
@@ -76,6 +77,7 @@ compileFun get_constants extra (fname, func) = inNewFunction $ do
                $items:decl_mem
                $items:get_constants
                $items:body'
+               $items:error_label
               cleanup:
                {
                $stms:free_cached

@@ -57,8 +57,11 @@ instance BuilderOps (Engine.Wise MC)
 
 instance PrettyRep MC
 
-instance TraverseOpStms (Engine.Wise MC) where
-  traverseOpStms = traverseMCOpStms traverseSOACStms
+instance TraverseOpBodies MC where
+  traverseOpBodies = traverseMCOpBodies traverseSOACBodies
+
+instance TraverseOpBodies (Engine.Wise MC) where
+  traverseOpBodies = traverseMCOpBodies traverseSOACBodies
 
 simpleMC :: Simplify.SimpleOps MC
 simpleMC = Simplify.bindableSimpleOps $ simplifyMCOp SOAC.simplifySOAC

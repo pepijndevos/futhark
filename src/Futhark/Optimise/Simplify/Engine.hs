@@ -26,11 +26,20 @@ module Futhark.Optimise.Simplify.Engine
     bindableSimpleOps,
     Env (envHoistBlockers, envRules),
     emptyEnv,
+    asksEngineEnv,
+    askVtable,
+    localVtable,
+    Protect,
+    protectIf,
+
+    -- * Hoisting
     HoistBlockers (..),
     neverBlocks,
     noExtraHoistBlockers,
     neverHoist,
+    Block (..),
     BlockPred,
+    blockWhen,
     orIf,
     hasFree,
     isConsumed,
@@ -39,11 +48,6 @@ module Futhark.Optimise.Simplify.Engine
     isOp,
     isNotSafe,
     isDeviceMigrated,
-    asksEngineEnv,
-    askVtable,
-    localVtable,
-    Protect,
-    protectIf,
 
     -- * Building blocks
     SimplifiableRep,
@@ -221,10 +225,23 @@ collectCerts m = do
   put (a, b, mempty)
   pure (x, cs)
 
--- | Mark that we have changed something and it would be a good idea
--- to re-run the simplifier.
+-- | Mark that we have changed something so we can run the simplifier again, to
+-- a fixed point.
 changed :: SimpleM rep ()
 changed = modify $ \(src, _, cs) -> (src, True, cs)
+
+-- | Run the computation and report whether it changed anything. If not, we can
+-- reuse the original code, along with its precomputed information. This saves
+-- on redundantly recomputing annotations, although the savings are likely
+-- marginal.
+collectChanged :: SimpleM rep a -> SimpleM rep (a, Bool)
+collectChanged m = do
+  (src, old, cs) <- get
+  put (src, False, cs)
+  x <- m
+  (src', new, cs') <- get
+  put (src', old || new, cs')
+  pure (x, new)
 
 usedCerts :: Certs -> SimpleM rep ()
 usedCerts cs = modify $ \(a, b, c) -> (a, b, cs <> c)
@@ -233,22 +250,21 @@ usedCerts cs = modify $ \(a, b, c) -> (a, b, cs <> c)
 enterLoop :: SimpleM rep a -> SimpleM rep a
 enterLoop = localVtable ST.deepen
 
-bindFParams :: (SimplifiableRep rep) => [FParam (Wise rep)] -> SimpleM rep a -> SimpleM rep a
+bindFParams :: [FParam (Wise rep)] -> SimpleM rep a -> SimpleM rep a
 bindFParams params =
   localVtable $ ST.insertFParams params
 
-bindLParams :: (SimplifiableRep rep) => [LParam (Wise rep)] -> SimpleM rep a -> SimpleM rep a
+bindLParams :: [LParam (Wise rep)] -> SimpleM rep a -> SimpleM rep a
 bindLParams params =
   localVtable $ \vtable -> foldr ST.insertLParam vtable params
 
 bindMerge ::
-  (SimplifiableRep rep) =>
   [(FParam (Wise rep), SubExp, SubExpRes)] ->
   SimpleM rep a ->
   SimpleM rep a
 bindMerge = localVtable . ST.insertLoopMerge
 
-bindLoopVar :: (SimplifiableRep rep) => VName -> IntType -> SubExp -> SimpleM rep a -> SimpleM rep a
+bindLoopVar :: VName -> IntType -> SubExp -> SimpleM rep a -> SimpleM rep a
 bindLoopVar var it bound =
   localVtable $ ST.insertLoopVar var it bound
 
@@ -419,7 +435,7 @@ protectCaseHoisted ses prior vs m = do
 -- further optimisation.
 notWorthHoisting :: (ASTRep rep) => BlockPred rep
 notWorthHoisting _ _ (Let pat _ e) =
-  not (safeExp e) && any ((> 0) . arrayRank) (patTypes pat)
+  blockWhen $ not (safeExp e) && any ((> 0) . arrayRank) (patTypes pat)
 
 -- Top-down simplify a statement (including copy propagation into the
 -- pattern and such).  Does not recurse into any sub-Bodies or Ops.
@@ -427,12 +443,14 @@ nonrecSimplifyStm ::
   (SimplifiableRep rep) =>
   Stm (Wise rep) ->
   SimpleM rep (Stm (Wise rep))
-nonrecSimplifyStm (Let pat (StmAux cs attrs loc (_, dec)) e) = do
-  cs' <- simplify cs
-  e' <- simplifyExpBase e
-  (pat', pat_cs) <- collectCerts $ traverse (simplify . snd) pat
-  let aux' = StmAux (cs' <> pat_cs) attrs loc dec
-  pure $ mkWiseStm pat' aux' e'
+nonrecSimplifyStm stm@(Let pat (StmAux cs attrs loc (_, dec)) e) = do
+  (stm', changed') <- collectChanged $ do
+    cs' <- simplify cs
+    e' <- simplifyExpBase e
+    (pat', pat_cs) <- collectCerts $ traverse (simplify . snd) pat
+    let aux' = StmAux (cs' <> pat_cs) attrs loc dec
+    pure $ mkWiseStm pat' aux' e'
+  pure $ if changed' then stm' else stm
 
 -- Bottom-up simplify a statement.  Recurses into sub-Bodies and Ops.
 -- Does not copy-propagate into the pattern and similar, as it is
@@ -443,10 +461,56 @@ recSimplifyStm ::
   Stm (Wise rep) ->
   UT.UsageTable ->
   SimpleM rep (Stms (Wise rep), Stm (Wise rep))
-recSimplifyStm (Let pat (StmAux cs attrs loc (_, dec)) e) usage = do
-  ((e', e_hoisted), e_cs) <- collectCerts $ simplifyExp (usage <> UT.usageInPat pat) pat e
+recSimplifyStm stm@(Let pat (StmAux cs attrs loc (_, dec)) e) usage = do
+  (((e', e_hoisted), e_cs), changed') <-
+    collectChanged . collectCerts $ simplifyExp (usage <> UT.usageInPat pat) pat e
   let aux' = StmAux (cs <> e_cs) attrs loc dec
-  pure (e_hoisted, mkWiseStm (removePatWisdom pat) aux' e')
+  pure $
+    if changed' || e_cs /= mempty
+      then (e_hoisted, mkWiseStm (removePatWisdom pat) aux' e')
+      else (mempty, stm)
+
+-- | The hoisting decision for a single statement. We use the
+-- terminology "hoisted" for a statement that is hoisted, and "kept"
+-- for a statement that is not hoisted.
+data Hoist rep
+  = Keep (Stm rep)
+  | Hoist (Stm rep)
+  | -- | Hoisted only if a hoisted statement depends on it ('SoftBlock').
+    HoistIfNeeded (Stm rep)
+
+-- | Finalise the hoisting decisions. First, a top-down pass keeps any
+-- statement that depends on a kept statement. Then a bottom-up pass
+-- keeps any 'HoistIfNeeded' statement that no remaining hoisted
+-- statement depends on. Keeping such a statement cannot affect any
+-- other statement, so no further iteration is needed.
+blockUnhoistedDeps ::
+  (ASTRep rep) =>
+  [Hoist rep] ->
+  [Either (Stm rep) (Stm rep)]
+blockUnhoistedDeps = snd . foldr pruneUnneeded (mempty, []) . snd . mapAccumL block mempty
+  where
+    block blocked (Keep stm) =
+      (blocked <> namesFromList (provides stm), Keep stm)
+    block blocked h
+      | blocked `namesIntersect` freeIn (hoistStm h) =
+          (blocked <> namesFromList (provides (hoistStm h)), Keep (hoistStm h))
+      | otherwise =
+          (blocked, h)
+
+    pruneUnneeded (Keep stm) (needed, stms) =
+      (needed, Left stm : stms)
+    pruneUnneeded (Hoist stm) (needed, stms) =
+      (needed <> freeIn stm, Right stm : stms)
+    pruneUnneeded (HoistIfNeeded stm) (needed, stms)
+      | any (`nameIn` needed) (provides stm) =
+          (needed <> freeIn stm, Right stm : stms)
+      | otherwise =
+          (needed, Left stm : stms)
+
+    hoistStm (Keep stm) = stm
+    hoistStm (Hoist stm) = stm
+    hoistStm (HoistIfNeeded stm) = stm
 
 hoistStms ::
   (SimplifiableRep rep) =>
@@ -468,8 +532,8 @@ hoistStms rules block orig_stms final = do
                 Op op -> opUsage op
                 _ -> mempty
       (x, _, stms') <- hoistableStms usageInStm stms
-      -- We need to do a final pass to ensure that nothing is
-      -- hoisted past something that it depends on.
+      -- We need to do a final pass to ensure that nothing is hoisted past
+      -- something that it depends on, and that nothing is needlessly hoisted.
       let (blocked, hoisted) = partitionEithers $ blockUnhoistedDeps stms'
       pure (x, blocked, hoisted)
 
@@ -483,23 +547,26 @@ hoistStms rules block orig_stms final = do
     process usageInStm stm stms usage x = do
       vtable <- askVtable
       res <- bottomUpSimplifyStm rules (vtable, usage) stm
+      let keep =
+            pure
+              ( x,
+                expandUsage usageInStm vtable usage stm
+                  `UT.without` provides stm,
+                Keep stm : stms
+              )
+          hoist how =
+            pure
+              ( x,
+                expandUsage usageInStm vtable usage stm,
+                how stm : stms
+              )
       case res of
-        Nothing -- Nothing to optimise - see if hoistable.
-          | block vtable usage stm ->
-              -- No, not hoistable.
-              pure
-                ( x,
-                  expandUsage usageInStm vtable usage stm
-                    `UT.without` provides stm,
-                  Left stm : stms
-                )
-          | otherwise ->
-              -- Yes, hoistable.
-              pure
-                ( x,
-                  expandUsage usageInStm vtable usage stm,
-                  Right stm : stms
-                )
+        Nothing ->
+          -- Nothing to optimise - see if hoistable.
+          case block vtable usage stm of
+            NoBlock -> hoist Hoist
+            SoftBlock -> hoist HoistIfNeeded
+            HardBlock -> keep
         Just optimstms -> do
           changed
           descend usageInStm optimstms $ pure (x, usage, stms)
@@ -524,26 +591,14 @@ hoistStms rules block orig_stms final = do
                 localVtable (ST.insertStm stms_h') $
                   hoistableStms usageInStm stms_t
               if not $ any (`UT.isUsedDirectly` usage) $ provides stms_h'
-                then -- Dead statement.
+                then do
+                  -- Dead statement.
+                  changed
                   pure (x, usage, stms_t')
                 else do
                   (stms_h_stms, stms_h'') <- recSimplifyStm stms_h' usage
                   descend usageInStm stms_h_stms $
                     process usageInStm stms_h'' stms_t' usage x
-
-blockUnhoistedDeps ::
-  (ASTRep rep) =>
-  [Either (Stm rep) (Stm rep)] ->
-  [Either (Stm rep) (Stm rep)]
-blockUnhoistedDeps = snd . mapAccumL block mempty
-  where
-    block blocked (Left need) =
-      (blocked <> namesFromList (provides need), Left need)
-    block blocked (Right need)
-      | blocked `namesIntersect` freeIn need =
-          (blocked <> namesFromList (provides need), Left need)
-      | otherwise =
-          (blocked, Right need)
 
 provides :: Stm rep -> [VName]
 provides = patNames . stmPat
@@ -573,36 +628,57 @@ expandUsage usageInStm vtable utable stm@(Let pat aux e) =
         map (`UT.usage` (uses `UT.withoutU` UT.presentU)) $
           namesToList aliases
 
-type BlockPred rep = ST.SymbolTable rep -> UT.UsageTable -> Stm rep -> Bool
+-- | Whether a statement may be hoisted. The constructors are ordered by
+-- strength.
+data Block
+  = -- | The statement may and should be hoisted when possible.
+    NoBlock
+  | -- | The statement legal to hoist, but worth doing only if a
+    -- 'NoBlock'-hoisted statement depends on it.
+    SoftBlock
+  | -- | The statement may not be hoisted.
+    HardBlock
+  deriving (Eq, Ord, Show)
+
+type BlockPred rep = ST.SymbolTable rep -> UT.UsageTable -> Stm rep -> Block
+
+-- | 'HardBlock' if true, otherwise 'NoBlock'.
+blockWhen :: Bool -> Block
+blockWhen True = HardBlock
+blockWhen False = NoBlock
 
 neverBlocks :: BlockPred rep
-neverBlocks _ _ _ = False
+neverBlocks _ _ _ = NoBlock
 
 alwaysBlocks :: BlockPred rep
-alwaysBlocks _ _ _ = True
+alwaysBlocks _ _ _ = HardBlock
 
 isFalse :: Bool -> BlockPred rep
-isFalse b _ _ _ = not b
+isFalse b _ _ _ = blockWhen $ not b
 
+-- | The strongest block of the two.
 orIf :: BlockPred rep -> BlockPred rep -> BlockPred rep
-orIf p1 p2 body vtable need = p1 body vtable need || p2 body vtable need
+orIf p1 p2 body vtable need = max (p1 body vtable need) (p2 body vtable need)
 
+-- | The weakest block of the two.
 andAlso :: BlockPred rep -> BlockPred rep -> BlockPred rep
-andAlso p1 p2 body vtable need = p1 body vtable need && p2 body vtable need
+andAlso p1 p2 body vtable need = min (p1 body vtable need) (p2 body vtable need)
 
 isConsumed :: BlockPred rep
-isConsumed _ utable = any (`UT.isConsumed` utable) . patNames . stmPat
+isConsumed _ utable = blockWhen . any (`UT.isConsumed` utable) . patNames . stmPat
 
 -- The main purpose of this rule is to avoid hoisting 'inblock' SegOps
 -- out of their enclosing SegOp, *including* when those are present in
 -- nested Bodies.
 isOp :: BlockPred rep
-isOp _ _ (Let _ _ Op {}) = True
-isOp vtable utable (Let _ _ (Match _ cs def_body _)) =
-  any (any (isOp vtable utable) . bodyStms) $ def_body : map caseBody cs
-isOp vtable utable (Let _ _ (Loop _ _ body)) =
-  any (isOp vtable utable) $ bodyStms body
-isOp _ _ _ = False
+isOp _ _ = blockWhen . isOpStm
+  where
+    isOpStm (Let _ _ Op {}) = True
+    isOpStm (Let _ _ (Match _ cs def_body _)) =
+      any (any isOpStm . bodyStms) $ def_body : map caseBody cs
+    isOpStm (Let _ _ (Loop _ _ body)) =
+      any isOpStm $ bodyStms body
+    isOpStm _ = False
 
 constructBody ::
   (SimplifiableRep rep) =>
@@ -625,18 +701,18 @@ blockIf block stms m = do
   hoistStms rules block stms m
 
 hasFree :: (ASTRep rep) => Names -> BlockPred rep
-hasFree ks _ _ need = ks `namesIntersect` freeIn need
+hasFree ks _ _ need = blockWhen $ ks `namesIntersect` freeIn need
 
 isNotSafe :: (ASTRep rep) => BlockPred rep
-isNotSafe _ _ = not . safeExp . stmExp
+isNotSafe _ _ = blockWhen . not . safeExp . stmExp
 
 isConsuming :: (Aliased rep) => BlockPred rep
-isConsuming _ _ = isUpdate . stmExp
+isConsuming _ _ = blockWhen . isUpdate . stmExp
   where
     isUpdate e = consumedInExp e /= mempty
 
 isNotCheap :: (ASTRep rep) => BlockPred rep
-isNotCheap _ _ = not . cheapStm
+isNotCheap _ _ = blockWhen . not . cheapStm
 
 cheapStm :: (ASTRep rep) => Stm rep -> Bool
 cheapStm = cheapExp . stmExp
@@ -695,25 +771,31 @@ matchBlocker cond (MatchDec _ ifsort) = do
                         || (ifsort == MatchEquiv && isManifest (stmExp stm))
                     )
              )
-          || ( ifsort /= MatchFallback
+          || ( (ifsort /= MatchFallback || safeAndCheap stm)
                  && any (`UT.isSize` usage) (patNames (stmPat stm))
                  && all primType (patTypes (stmPat stm))
              )
-      notDesirableToHoist _ usage stm = not $ desirableToHoist usage stm
+      -- A fallback branch may be protecting an unsafe computation, but we do
+      -- want to hoist size computations out of it when they are themselves
+      -- safe. This is important for hoisting the sizes of allocations.
+      safeAndCheap stm = safeExp (stmExp stm) && cheapStm stm
+      notDesirableToHoist _ usage stm = blockWhen $ not $ desirableToHoist usage stm
+
+      isNotHoistableBnd _ _ = blockWhen . notHoistableBnd
 
       -- No matter what, we always want to hoist constants as much as
       -- possible.
-      isNotHoistableBnd _ _ (Let _ _ (BasicOp ArrayLit {})) = False
-      isNotHoistableBnd _ _ (Let _ _ (BasicOp SubExp {})) = False
+      notHoistableBnd (Let _ _ (BasicOp ArrayLit {})) = False
+      notHoistableBnd (Let _ _ (BasicOp SubExp {})) = False
       -- Hoist things that are free.
-      isNotHoistableBnd _ _ (Let _ _ (BasicOp Reshape {})) = False
-      isNotHoistableBnd _ _ (Let _ _ (BasicOp Rearrange {})) = False
-      isNotHoistableBnd _ _ (Let _ _ (BasicOp (Index _ slice))) =
+      notHoistableBnd (Let _ _ (BasicOp Reshape {})) = False
+      notHoistableBnd (Let _ _ (BasicOp Rearrange {})) = False
+      notHoistableBnd (Let _ _ (BasicOp (Index _ slice))) =
         null $ sliceDims slice
       --
-      isNotHoistableBnd _ _ stm
+      notHoistableBnd stm
         | is_alloc_fun stm = False
-      isNotHoistableBnd _ _ _ =
+      notHoistableBnd _ =
         -- Hoist aggressively out of versioning branches.
         ifsort /= MatchEquiv
 
@@ -736,13 +818,14 @@ simplifyBody ::
   [UT.Usages] ->
   Body (Wise rep) ->
   SimpleM rep (Stms (Wise rep), Body (Wise rep))
-simplifyBody blocker usage res_usages (Body _ stms res) = do
-  (res', stms', hoisted) <-
-    blockIf blocker stms $ do
+simplifyBody blocker usage res_usages body@(Body _ stms res) = do
+  ((res', stms', hoisted), changed') <-
+    collectChanged . blockIf blocker stms $ do
       (res', res_usage) <- simplifyResult res_usages res
       pure (res', res_usage <> usage)
-  body' <- constructBody stms' res'
-  pure (hoisted, body')
+  if changed'
+    then (hoisted,) <$> constructBody stms' res'
+    else pure (mempty, body)
 
 -- | Simplify a single body.
 simplifyBodyNoHoisting ::
@@ -937,9 +1020,9 @@ isDeviceMigrated vtable _ stm
     Just arr_t <- ST.lookupType arr vtable,
     [size] <- arrayDims arr_t,
     size == intConst Int64 1 =
-      True
+      HardBlock
   | otherwise =
-      False
+      NoBlock
 
 -- The simple nonrecursive case that we can perform without bottom-up
 -- information.
@@ -951,6 +1034,7 @@ simplifyExpBase (BasicOp (BinOp op x y))
   | commutativeBinOp op = do
       x' <- simplify x
       y' <- simplify y
+      when (x' > y') changed
       pure $ BasicOp $ BinOp op (min x' y') (max x' y')
 simplifyExpBase e = mapExpM hoist e
   where
@@ -969,7 +1053,7 @@ type SimplifiableRep rep =
     Simplifiable (LParamInfo rep),
     Simplifiable (RetType rep),
     Simplifiable (BranchType rep),
-    TraverseOpStms (Wise rep),
+    TraverseOpBodies (Wise rep),
     CanBeWise (OpC rep),
     ST.IndexOp (Op (Wise rep)),
     IsOp (OpC rep),
@@ -1115,14 +1199,23 @@ simplifyLambdaWith f blocked usage lam@(Lambda params rettype body) = do
 
 instance Simplifiable Certs where
   simplify (Certs []) = pure (Certs [])
-  simplify (Certs ocs) = Certs . nubOrd . concat <$> mapM check ocs
+  simplify (Certs ocs) = do
+    ocs' <- nubOrd . concat <$> mapM check ocs
+    when (ocs' /= ocs) changed
+    pure $ Certs ocs'
     where
-      check idd = do
-        vv <- ST.lookupSubExp idd <$> askVtable
-        case vv of
-          Just (Constant _, Certs cs) -> pure cs
-          Just (Var idd', _) -> pure [idd']
-          _ -> pure [idd]
+      check v = do
+        e <- ST.lookupBasicOp v <$> askVtable
+        case e of
+          Just (SubExp (Constant _), Certs cs) -> pure cs
+          Just (SubExp (Var v'), Certs cs) -> pure $ v' : cs
+          -- Some special cases that recognise that only the data dependency to
+          -- the originating assert is important.
+          Just (Rearrange v' _, Certs cs) -> (<> cs) <$> check v'
+          Just (Reshape v' _, Certs cs) -> (<> cs) <$> check v'
+          Just (Replicate _ (Var v'), Certs cs) -> (<> cs) <$> check v'
+          Just (Index v' _, Certs cs) -> (<> cs) <$> check v'
+          _ -> pure [v]
 
 simplifyFun ::
   (SimplifiableRep rep) =>
@@ -1132,9 +1225,14 @@ simplifyFun (FunDef entry attrs fname rettype params body) = do
   rettype' <- mapM (bitraverse simplify pure) rettype
   params' <- mapM (traverse simplify) params
   let usages = map usageFromRet rettype'
-  body' <- bindFParams params $ simplifyBodyNoHoisting mempty usages body
+  body' <-
+    bindFParams params . localVtable (ST.noteEntrySizes entry_sizes) $
+      simplifyBodyNoHoisting mempty usages body
   pure $ FunDef entry attrs fname rettype' params' body'
   where
+    entry_sizes
+      | isJust entry = foldMap (mapMaybe subExpVar . arrayDims . paramType) params
+      | otherwise = []
     aliasable Array {} = True
     aliasable _ = False
     aliasable_params =

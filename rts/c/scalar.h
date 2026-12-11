@@ -35,7 +35,7 @@ SCALAR_FUN_ATTR uint32_t sub32(uint32_t x, uint32_t y) { return x - y; }
 SCALAR_FUN_ATTR uint64_t sub64(uint64_t x, uint64_t y) { return x - y; }
 
 SCALAR_FUN_ATTR uint8_t   mul8(uint8_t x, uint8_t y)   { return x * y; }
-SCALAR_FUN_ATTR uint16_t mul16(uint16_t x, uint16_t y) { return x * y; }
+SCALAR_FUN_ATTR uint16_t mul16(uint16_t x, uint16_t y) { return (uint32_t)x * y; }
 SCALAR_FUN_ATTR uint32_t mul32(uint32_t x, uint32_t y) { return x * y; }
 SCALAR_FUN_ATTR uint64_t mul64(uint64_t x, uint64_t y) { return x * y; }
 
@@ -626,20 +626,23 @@ SCALAR_FUN_ATTR uint16_t umax16(uint16_t x, uint16_t y) { return x < y ? y : x; 
 SCALAR_FUN_ATTR uint32_t umax32(uint32_t x, uint32_t y) { return x < y ? y : x; }
 SCALAR_FUN_ATTR uint64_t umax64(uint64_t x, uint64_t y) { return x < y ? y : x; }
 
-SCALAR_FUN_ATTR uint8_t   shl8(uint8_t x, uint8_t y)   { return (uint8_t)(x << y); }
-SCALAR_FUN_ATTR uint16_t shl16(uint16_t x, uint16_t y) { return (uint16_t)(x << y); }
-SCALAR_FUN_ATTR uint32_t shl32(uint32_t x, uint32_t y) { return x << y; }
-SCALAR_FUN_ATTR uint64_t shl64(uint64_t x, uint64_t y) { return x << y; }
+// The shift amount is masked to the bit width, which gives defined
+// behaviour for all shift amounts, and which compilers know how to
+// recognise as part of rotation idioms.
+SCALAR_FUN_ATTR uint8_t   shl8(uint8_t x, uint8_t y)   { return (uint8_t)(x << (y & 7)); }
+SCALAR_FUN_ATTR uint16_t shl16(uint16_t x, uint16_t y) { return (uint16_t)(x << (y & 15)); }
+SCALAR_FUN_ATTR uint32_t shl32(uint32_t x, uint32_t y) { return x << (y & 31); }
+SCALAR_FUN_ATTR uint64_t shl64(uint64_t x, uint64_t y) { return x << (y & 63); }
 
-SCALAR_FUN_ATTR uint8_t   lshr8(uint8_t x, uint8_t y)   { return x >> y; }
-SCALAR_FUN_ATTR uint16_t lshr16(uint16_t x, uint16_t y) { return x >> y; }
-SCALAR_FUN_ATTR uint32_t lshr32(uint32_t x, uint32_t y) { return x >> y; }
-SCALAR_FUN_ATTR uint64_t lshr64(uint64_t x, uint64_t y) { return x >> y; }
+SCALAR_FUN_ATTR uint8_t   lshr8(uint8_t x, uint8_t y)   { return x >> (y & 7); }
+SCALAR_FUN_ATTR uint16_t lshr16(uint16_t x, uint16_t y) { return x >> (y & 15); }
+SCALAR_FUN_ATTR uint32_t lshr32(uint32_t x, uint32_t y) { return x >> (y & 31); }
+SCALAR_FUN_ATTR uint64_t lshr64(uint64_t x, uint64_t y) { return x >> (y & 63); }
 
-SCALAR_FUN_ATTR int8_t   ashr8(int8_t x, int8_t y)   { return x >> y; }
-SCALAR_FUN_ATTR int16_t ashr16(int16_t x, int16_t y) { return x >> y; }
-SCALAR_FUN_ATTR int32_t ashr32(int32_t x, int32_t y) { return x >> y; }
-SCALAR_FUN_ATTR int64_t ashr64(int64_t x, int64_t y) { return x >> y; }
+SCALAR_FUN_ATTR int8_t   ashr8(int8_t x, int8_t y)   { return x >> (y & 7); }
+SCALAR_FUN_ATTR int16_t ashr16(int16_t x, int16_t y) { return x >> (y & 15); }
+SCALAR_FUN_ATTR int32_t ashr32(int32_t x, int32_t y) { return x >> (y & 31); }
+SCALAR_FUN_ATTR int64_t ashr64(int64_t x, int64_t y) { return x >> (y & 63); }
 
 SCALAR_FUN_ATTR uint8_t   and8(uint8_t x, uint8_t y)   { return x & y; }
 SCALAR_FUN_ATTR uint16_t and16(uint16_t x, uint16_t y) { return x & y; }
@@ -676,7 +679,7 @@ SCALAR_FUN_ATTR bool sle16(int16_t x, int16_t y) { return x <= y; }
 SCALAR_FUN_ATTR bool sle32(int32_t x, int32_t y) { return x <= y; }
 SCALAR_FUN_ATTR bool sle64(int64_t x, int64_t y) { return x <= y; }
 
-SCALAR_FUN_ATTR uint8_t pow8(uint8_t x, uint8_t y) {
+SCALAR_FUN_ATTR uint8_t upow8(uint8_t x, uint8_t y) {
   uint8_t res = 1, rem = y;
   while (rem != 0) {
     if (rem & 1)
@@ -687,18 +690,18 @@ SCALAR_FUN_ATTR uint8_t pow8(uint8_t x, uint8_t y) {
   return res;
 }
 
-SCALAR_FUN_ATTR uint16_t pow16(uint16_t x, uint16_t y) {
+SCALAR_FUN_ATTR uint16_t upow16(uint16_t x, uint16_t y) {
   uint16_t res = 1, rem = y;
   while (rem != 0) {
     if (rem & 1)
-      res *= x;
+      res = mul16(res, x);
     rem >>= 1;
-    x *= x;
+    x = mul16(x, x);
   }
   return res;
 }
 
-SCALAR_FUN_ATTR uint32_t pow32(uint32_t x, uint32_t y) {
+SCALAR_FUN_ATTR uint32_t upow32(uint32_t x, uint32_t y) {
   uint32_t res = 1, rem = y;
   while (rem != 0) {
     if (rem & 1)
@@ -709,7 +712,7 @@ SCALAR_FUN_ATTR uint32_t pow32(uint32_t x, uint32_t y) {
   return res;
 }
 
-SCALAR_FUN_ATTR uint64_t pow64(uint64_t x, uint64_t y) {
+SCALAR_FUN_ATTR uint64_t upow64(uint64_t x, uint64_t y) {
   uint64_t res = 1, rem = y;
   while (rem != 0) {
     if (rem & 1)
@@ -719,6 +722,11 @@ SCALAR_FUN_ATTR uint64_t pow64(uint64_t x, uint64_t y) {
   }
   return res;
 }
+
+SCALAR_FUN_ATTR int8_t  spow8(int8_t x, int8_t y) { return (int8_t)upow8((uint8_t)x, (uint8_t)y); }
+SCALAR_FUN_ATTR int16_t spow16(int16_t x, int16_t y) { return (int16_t)upow16((uint16_t)x, (uint16_t)y); }
+SCALAR_FUN_ATTR int32_t spow32(int32_t x, int32_t y) { return (int32_t)upow32((uint32_t)x, (uint32_t)y); }
+SCALAR_FUN_ATTR int64_t spow64(int64_t x, int64_t y) { return (int64_t)upow64((uint64_t)x, (uint64_t)y); }
 
 SCALAR_FUN_ATTR bool  itob_i8_bool(int8_t x)  { return x != 0; }
 SCALAR_FUN_ATTR bool itob_i16_bool(int16_t x) { return x != 0; }
@@ -763,16 +771,15 @@ SCALAR_FUN_ATTR int64_t btoi_bool_i64(bool x) { return x; }
 #define zext_i64_i32(x) ((int32_t) (uint64_t) (x))
 #define zext_i64_i64(x) ((int64_t) (uint64_t) (x))
 
-SCALAR_FUN_ATTR int8_t   abs8(int8_t x)  { return (int8_t)abs(x); }
-SCALAR_FUN_ATTR int16_t abs16(int16_t x) { return (int16_t)abs(x); }
+SCALAR_FUN_ATTR int8_t   abs8(int8_t x)  { return x < 0 ? (int8_t)sub8(0, x) : x; }
+SCALAR_FUN_ATTR int16_t abs16(int16_t x) { return x < 0 ? (int16_t)sub16(0, x) : x; }
+#if defined(__OPENCL_VERSION__)
 SCALAR_FUN_ATTR int32_t abs32(int32_t x) { return abs(x); }
-SCALAR_FUN_ATTR int64_t abs64(int64_t x) {
-#if defined(__OPENCL_VERSION__) || defined(ISPC)
-  return abs(x);
+SCALAR_FUN_ATTR int64_t abs64(int64_t x) { return abs(x); }
 #else
-  return llabs(x);
+SCALAR_FUN_ATTR int32_t abs32(int32_t x) { return x < 0 ? (int32_t)sub32(0, x) : x; }
+SCALAR_FUN_ATTR int64_t abs64(int64_t x) { return x < 0 ? (int64_t)sub64(0, x) : x; }
 #endif
-}
 
 #if defined(__OPENCL_VERSION__)
 
@@ -915,8 +922,8 @@ SCALAR_FUN_ATTR uint32_t futrts_umad_hi32(uint32_t a, uint32_t b, uint32_t c) { 
 SCALAR_FUN_ATTR uint64_t futrts_umad_hi64(uint64_t a, uint64_t b, uint64_t c) { return futrts_umul_hi64(a, b) + c; }
 SCALAR_FUN_ATTR  uint8_t futrts_smad_hi8 ( int8_t a,  int8_t b,  int8_t c) { return futrts_smul_hi8(a, b) + c; }
 SCALAR_FUN_ATTR uint16_t futrts_smad_hi16(int16_t a, int16_t b, int16_t c) { return futrts_smul_hi16(a, b) + c; }
-SCALAR_FUN_ATTR uint32_t futrts_smad_hi32(int32_t a, int32_t b, int32_t c) { return futrts_smul_hi32(a, b) + c; }
-SCALAR_FUN_ATTR uint64_t futrts_smad_hi64(int64_t a, int64_t b, int64_t c) { return futrts_smul_hi64(a, b) + c; }
+SCALAR_FUN_ATTR uint32_t futrts_smad_hi32(int32_t a, int32_t b, int32_t c) { return (uint32_t)futrts_smul_hi32(a, b) + (uint32_t)c; }
+SCALAR_FUN_ATTR uint64_t futrts_smad_hi64(int64_t a, int64_t b, int64_t c) { return (uint64_t)futrts_smul_hi64(a, b) + (uint64_t)c; }
 #endif
 
 #if defined(__OPENCL_VERSION__)
@@ -1038,12 +1045,18 @@ SCALAR_FUN_ATTR float fpow32(float x, float y) { return pow(x, y); }
 #elif defined(ISPC)
 
 SCALAR_FUN_ATTR float fabs32(float x) { return abs(x); }
-SCALAR_FUN_ATTR float fmax32(float x, float y) { return isnan(x) ? y : isnan(y) ? x : max(x, y); }
-SCALAR_FUN_ATTR float fmin32(float x, float y) { return isnan(x) ? y : isnan(y) ? x : min(x, y); }
+// ISPC's max and min pick either zero depending on operand order. When the
+// operands are equal, the AND of their bits is the larger zero, and the OR the
+// smaller.
+SCALAR_FUN_ATTR float fmax32(float x, float y) { return isnan(x) ? y : isnan(y) ? x : x == y ? floatbits(intbits(x) & intbits(y)) : max(x, y); }
+SCALAR_FUN_ATTR float fmin32(float x, float y) { return isnan(x) ? y : isnan(y) ? x : x == y ? floatbits(intbits(x) | intbits(y)) : min(x, y); }
+// ISPC's float pow mishandles special cases such as a negative base
+// with an integral exponent, or 0**0, so go via double.
 SCALAR_FUN_ATTR float fpow32(float a, float b) {
   float ret;
   foreach_active (i) {
-      uniform float r = pow(extract(a, i), extract(b, i));
+      uniform float r = (uniform float)pow((uniform double)extract(a, i),
+                                           (uniform double)extract(b, i));
       ret = insert(ret, i, r);
   }
   return ret;
@@ -1172,9 +1185,10 @@ SCALAR_FUN_ATTR float futrts_gamma32(float x) { return tgamma(x); }
 SCALAR_FUN_ATTR float futrts_lgamma32(float x) { return lgamma(x); }
 SCALAR_FUN_ATTR float futrts_erf32(float x) { return erf(x); }
 SCALAR_FUN_ATTR float futrts_erfc32(float x) { return erfc(x); }
-SCALAR_FUN_ATTR float fmod32(float x, float y) { return fmod(x, y); }
+SCALAR_FUN_ATTR float frem32(float x, float y) { return fmod(x, y); }
 SCALAR_FUN_ATTR float futrts_round32(float x) { return rint(x); }
 SCALAR_FUN_ATTR float futrts_floor32(float x) { return floor(x); }
+SCALAR_FUN_ATTR float futrts_trunc32(float x) { return trunc(x); }
 SCALAR_FUN_ATTR float futrts_ceil32(float x) { return ceil(x); }
 SCALAR_FUN_ATTR float futrts_nextafter32(float x, float y) { return nextafter(x, y); }
 SCALAR_FUN_ATTR float futrts_lerp32(float v0, float v1, float t) { return mix(v0, v1, t); }
@@ -1321,9 +1335,12 @@ SCALAR_FUN_ATTR float futrts_erfc32(float x) {
   return res;
 }
 
-SCALAR_FUN_ATTR float fmod32(float x, float y) { return x - y * trunc(x/y); }
+SCALAR_FUN_ATTR float frem32(float x, float y) {
+  return futrts_isinf32(y) && futrts_isfinite32(x) ? x : x - y * trunc(x/y);
+}
 SCALAR_FUN_ATTR float futrts_round32(float x) { return round(x); }
 SCALAR_FUN_ATTR float futrts_floor32(float x) { return floor(x); }
+SCALAR_FUN_ATTR float futrts_trunc32(float x) { return trunc(x); }
 SCALAR_FUN_ATTR float futrts_ceil32(float x) { return ceil(x); }
 
 extern "C" unmasked uniform float nextafterf(uniform float x, uniform float y);
@@ -1345,9 +1362,9 @@ SCALAR_FUN_ATTR float futrts_ldexp32(float x, int32_t y) {
 }
 
 SCALAR_FUN_ATTR float futrts_copysign32(float x, float y) {
-  int32_t xb = fptobits_f32_i32(x);
-  int32_t yb = fptobits_f32_i32(y);
-  return bitstofp_i32_f32((xb & ~(1<<31)) | (yb & (1<<31)));
+  uint32_t xb = (uint32_t)fptobits_f32_i32(x);
+  uint32_t yb = (uint32_t)fptobits_f32_i32(y);
+  return bitstofp_i32_f32((int32_t)((xb & 0x7fffffffu) | (yb & 0x80000000u)));
 }
 
 SCALAR_FUN_ATTR float futrts_mad32(float a, float b, float c) {
@@ -1408,9 +1425,10 @@ SCALAR_FUN_ATTR float futrts_gamma32(float x) { return tgammaf(x); }
 SCALAR_FUN_ATTR float futrts_lgamma32(float x) { return lgammaf(x); }
 SCALAR_FUN_ATTR float futrts_erf32(float x) { return erff(x); }
 SCALAR_FUN_ATTR float futrts_erfc32(float x) { return erfcf(x); }
-SCALAR_FUN_ATTR float fmod32(float x, float y) { return fmodf(x, y); }
+SCALAR_FUN_ATTR float frem32(float x, float y) { return fmodf(x, y); }
 SCALAR_FUN_ATTR float futrts_round32(float x) { return rintf(x); }
 SCALAR_FUN_ATTR float futrts_floor32(float x) { return floorf(x); }
+SCALAR_FUN_ATTR float futrts_trunc32(float x) { return truncf(x); }
 SCALAR_FUN_ATTR float futrts_ceil32(float x) { return ceilf(x); }
 SCALAR_FUN_ATTR float futrts_nextafter32(float x, float y) { return nextafterf(x, y); }
 SCALAR_FUN_ATTR float futrts_lerp32(float v0, float v1, float t) { return v0 + (v1 - v0) * t; }
@@ -1420,6 +1438,11 @@ SCALAR_FUN_ATTR float futrts_mad32(float a, float b, float c) { return a * b + c
 SCALAR_FUN_ATTR float futrts_fma32(float a, float b, float c) { return fmaf(a, b, c); }
 
 #endif
+
+SCALAR_FUN_ATTR float fmod32(float x, float y) {
+  float r = frem32(x, y);
+  return r == 0 ? futrts_copysign32(0, y) : ((r < 0) != (y < 0) ? r + y : r);
+}
 
 #if defined(ISPC)
 
@@ -1479,13 +1502,14 @@ SCALAR_FUN_ATTR double uitofp_i16_f64(uint16_t x) { return (double) x; }
 SCALAR_FUN_ATTR double uitofp_i32_f64(uint32_t x) { return (double) x; }
 SCALAR_FUN_ATTR double uitofp_i64_f64(uint64_t x) { return (double) x; }
 SCALAR_FUN_ATTR double fabs64(double x) { return abs(x); }
-SCALAR_FUN_ATTR double fmax64(double x, double y) { return isnan(x) ? y : isnan(y) ? x : max(x, y); }
-SCALAR_FUN_ATTR double fmin64(double x, double y) { return isnan(x) ? y : isnan(y) ? x : min(x, y); }
+// See fmax32.
+SCALAR_FUN_ATTR double fmax64(double x, double y) { return isnan(x) ? y : isnan(y) ? x : x == y ? doublebits(intbits(x) & intbits(y)) : max(x, y); }
+SCALAR_FUN_ATTR double fmin64(double x, double y) { return isnan(x) ? y : isnan(y) ? x : x == y ? doublebits(intbits(x) | intbits(y)) : min(x, y); }
 
 SCALAR_FUN_ATTR double fpow64(double a, double b) {
-  float ret;
+  double ret;
   foreach_active (i) {
-      uniform float r = pow(extract(a, i), extract(b, i));
+      uniform double r = pow(extract(a, i), extract(b, i));
       ret = insert(ret, i, r);
   }
   return ret;
@@ -1507,7 +1531,7 @@ SCALAR_FUN_ATTR double futrts_rsqrt64(double x) { return 1/sqrt(x); }
 SCALAR_FUN_ATTR double futrts_cbrt64(double x) {
   double res;
   foreach_active (i) {
-    uniform double r = cbrtf(extract(x, i));
+    uniform double r = cbrt(extract(x, i));
     res = insert(res, i, r);
   }
   return res;
@@ -1602,7 +1626,7 @@ SCALAR_FUN_ATTR double futrts_fma64(double a, double b, double c) { return a * b
 SCALAR_FUN_ATTR double futrts_round64(double x) { return round(x); }
 SCALAR_FUN_ATTR double futrts_ceil64(double x) { return ceil(x); }
 
-extern "C" unmasked uniform double nextafter(uniform float x, uniform double y);
+extern "C" unmasked uniform double nextafter(uniform double x, uniform double y);
 SCALAR_FUN_ATTR double futrts_nextafter64(double x, double y) {
   double res;
   foreach_active (i) {
@@ -1613,6 +1637,7 @@ SCALAR_FUN_ATTR double futrts_nextafter64(double x, double y) {
 }
 
 SCALAR_FUN_ATTR double futrts_floor64(double x) { return floor(x); }
+SCALAR_FUN_ATTR double futrts_trunc64(double x) { return trunc(x); }
 SCALAR_FUN_ATTR bool futrts_isnan64(double x) { return isnan(x); }
 
 SCALAR_FUN_ATTR int8_t fptosi_f64_i8(double x) {
@@ -1683,23 +1708,11 @@ SCALAR_FUN_ATTR bool ftob_f64_bool(double x) { return x != 0.0; }
 SCALAR_FUN_ATTR double btof_bool_f64(bool x) { return x ? 1.0 : 0.0; }
 
 SCALAR_FUN_ATTR int64_t fptobits_f64_i64(double x) {
-  int64_t res;
-  foreach_active (i) {
-    uniform double tmp = extract(x, i);
-    uniform int64_t r = *((uniform int64_t* uniform)&tmp);
-    res = insert(res, i, r);
-  }
-  return res;
+  return intbits(x);
 }
 
 SCALAR_FUN_ATTR double bitstofp_i64_f64(int64_t x) {
-  double res;
-  foreach_active (i) {
-    uniform int64_t tmp = extract(x, i);
-    uniform double r = *((uniform double* uniform)&tmp);
-    res = insert(res, i, r);
-  }
-  return res;
+  return doublebits(x);
 }
 
 SCALAR_FUN_ATTR uniform int64_t fptobits_f64_i64(uniform double x) {
@@ -1710,8 +1723,8 @@ SCALAR_FUN_ATTR uniform double bitstofp_i64_f64(uniform int64_t x) {
   return doublebits(x);
 }
 
-SCALAR_FUN_ATTR double fmod64(double x, double y) {
-  return x - y * trunc(x/y);
+SCALAR_FUN_ATTR double frem64(double x, double y) {
+  return futrts_isinf64(y) && futrts_isfinite64(x) ? x : x - y * trunc(x/y);
 }
 
 SCALAR_FUN_ATTR double fsignum64(double x) {
@@ -1727,9 +1740,10 @@ SCALAR_FUN_ATTR double futrts_ldexp64(double x, int32_t y) {
 }
 
 SCALAR_FUN_ATTR double futrts_copysign64(double x, double y) {
-  int64_t xb = fptobits_f64_i64(x);
-  int64_t yb = fptobits_f64_i64(y);
-  return bitstofp_i64_f64((xb & ~(((int64_t)1)<<63)) | (yb & (((int64_t)1)<<63)));
+  uint64_t sign = ((uint64_t)1) << 63;
+  uint64_t xb = (uint64_t)fptobits_f64_i64(x);
+  uint64_t yb = (uint64_t)fptobits_f64_i64(y);
+  return bitstofp_i64_f64((int64_t)((xb & ~sign) | (yb & sign)));
 }
 
 SCALAR_FUN_ATTR double futrts_mad64(double a, double b, double c) { return a * b + c; }
@@ -1866,6 +1880,7 @@ SCALAR_FUN_ATTR double futrts_round64(double x) { return rint(x); }
 SCALAR_FUN_ATTR double futrts_ceil64(double x) { return ceil(x); }
 SCALAR_FUN_ATTR double futrts_nextafter64(double x, double y) { return nextafter(x, y); }
 SCALAR_FUN_ATTR double futrts_floor64(double x) { return floor(x); }
+SCALAR_FUN_ATTR double futrts_trunc64(double x) { return trunc(x); }
 SCALAR_FUN_ATTR bool futrts_isnan64(double x) { return isnan(x); }
 SCALAR_FUN_ATTR bool futrts_isinf64(double x) { return isinf(x); }
 
@@ -1956,7 +1971,7 @@ SCALAR_FUN_ATTR double bitstofp_i64_f64(int64_t x) {
   return p.t;
 }
 
-SCALAR_FUN_ATTR double fmod64(double x, double y) {
+SCALAR_FUN_ATTR double frem64(double x, double y) {
   return fmod(x, y);
 }
 
@@ -1994,6 +2009,11 @@ SCALAR_FUN_ATTR float fpconv_f64_f32(double x) { return (float) x; }
 SCALAR_FUN_ATTR double fpconv_f64_f64(double x) { return (double) x; }
 
 #endif
+
+SCALAR_FUN_ATTR double fmod64(double x, double y) {
+  double r = frem64(x, y);
+  return r == 0 ? futrts_copysign64(0, y) : ((r < 0) != (y < 0) ? r + y : r);
+}
 
 #endif
 

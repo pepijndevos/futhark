@@ -50,16 +50,18 @@ defCall :: CallCompiler op s
 defCall dests fname args = do
   let out_args = [[C.cexp|&$id:d|] | d <- dests]
       args' = [C.cexp|ctx|] : out_args ++ args
-  item [C.citem|if ($id:(funName fname)($args:args') != 0) { err = 1; goto cleanup; }|]
+  failure <- failureJump
+  item [C.citem|if ($id:(funName fname)($args:args') != 0) { err = 1; $stm:failure }|]
 
 defError :: ErrorCompiler op s
 defError msg stacktrace = do
   (formatstr, formatargs) <- errorMsgString msg
   let formatstr' = "Error: " <> formatstr <> "\n\nBacktrace:\n%s"
+  failure <- failureJump
   items
     [C.citems|set_error(ctx, msgprintf($string:formatstr', $args:formatargs, $string:stacktrace));
               err = FUTHARK_PROGRAM_ERROR;
-              goto cleanup;|]
+              $stm:failure|]
 
 lmadcopyCPU :: DoCopy op s
 lmadcopyCPU _ t shape dst (dstoffset, dststride) src (srcoffset, srcstride) = do
@@ -175,12 +177,15 @@ defineMemorySpace space = do
                       desc, block->desc, $string:spacedesc, *(block->references));
     }
     if (*(block->references) == 0) {
+      lock_lock(&ctx->mem_lock);
       ctx->$id:usagename -= block->size;
+      long long new_usage = ctx->$id:usagename;
+      lock_unlock(&ctx->mem_lock);
       $items:free
       free(block->references);
       if (ctx->detail_memory) {
         fprintf(ctx->log, "%lld bytes freed (now allocated: %lld bytes)\n",
-                (long long) block->size, (long long) ctx->$id:usagename);
+                (long long) block->size, new_usage);
       }
     }
     block->references = NULL;
@@ -189,14 +194,14 @@ defineMemorySpace space = do
 }|]
 
   -- When allocating a memory block we initialise the reference count to 1.
-  alloc <-
-    collect $
+  (alloc, alloc_items) <-
+    collect' $
       allocRawMem [C.cexp|block->mem|] [C.cexp|size|] space [C.cexp|desc|]
   let allocdef =
         [C.cedecl|int $id:(fatMemAlloc space) ($ty:ctx_ty *ctx, $ty:mty *block, typename int64_t size, const char *desc) {
   if (size < 0) {
     futhark_panic(1, "Negative allocation of %lld bytes attempted for %s in %s.\n",
-          (long long)size, desc, $string:spacedesc, ctx->$id:usagename);
+          (long long int)size, desc, $string:spacedesc);
   }
   int ret = $id:(fatMemUnRef space)(ctx, block, desc);
 
@@ -211,26 +216,24 @@ defineMemorySpace space = do
             (long long) ctx->$id:usagename);
   }
 
-  $items:alloc
+  $items:alloc_items
 
-  if (ctx->error == NULL) {
+  if ($exp:alloc == FUTHARK_SUCCESS) {
     block->references = (int*) malloc(sizeof(int));
     *(block->references) = 1;
     block->size = size;
     block->desc = desc;
-    long long new_usage = ctx->$id:usagename + size;
-    if (ctx->detail_memory) {
-      fprintf(ctx->log, "Received block of %lld bytes; now allocated: %lld bytes",
-              (long long)block->size, new_usage);
-    }
-    ctx->$id:usagename = new_usage;
-    if (new_usage > ctx->$id:peakname) {
+    lock_lock(&ctx->mem_lock);
+    ctx->$id:usagename += size;
+    long long new_usage = ctx->$id:usagename;
+    int new_peak = new_usage > ctx->$id:peakname;
+    if (new_peak) {
       ctx->$id:peakname = new_usage;
-      if (ctx->detail_memory) {
-        fprintf(ctx->log, " (new peak).\n");
-      }
-    } else if (ctx->detail_memory) {
-        fprintf(ctx->log, ".\n");
+    }
+    lock_unlock(&ctx->mem_lock);
+    if (ctx->detail_memory) {
+      fprintf(ctx->log, "Received block of %lld bytes; now allocated: %lld bytes%s",
+              (long long)block->size, new_usage, new_peak ? " (new peak).\n" : ".\n");
     }
     return FUTHARK_SUCCESS;
   } else {
@@ -245,7 +248,7 @@ defineMemorySpace space = do
                            $string:spacedesc,
                            (long long) size,
                            (long long) ctx->$id:usagename,
-                           old_error);
+                           old_error != NULL ? old_error : "");
     free(old_error);
     lock_unlock(&ctx->error_lock);
     return FUTHARK_OUT_OF_MEMORY;
@@ -656,6 +659,7 @@ compileConstants (Constants ps init_consts) = do
       compileCode init_consts
     decl_mem <- declAllocatedMem
     free_mem <- freeAllocatedMem
+    error_label <- errorLabel
     libDecl
       [C.cedecl|static int init_constants($ty:ctx_ty *ctx) {
         (void)ctx;
@@ -665,6 +669,7 @@ compileConstants (Constants ps init_consts) = do
         $items:init_consts'
         $items:free_mem
         $items:undefs
+        $items:error_label
         cleanup:
         return err;
       }|]
@@ -674,8 +679,9 @@ compileConstants (Constants ps init_consts) = do
     libDecl
       [C.cedecl|static int free_constants($ty:ctx_ty *ctx) {
         (void)ctx;
+        int err = 0;
         $items:free_consts
-        return 0;
+        return err;
       }|]
 
   mapM getConst ps
@@ -697,7 +703,8 @@ compileConstants (Constants ps init_consts) = do
     resetMemConst (MemParam name space) = resetMem name space
 
     freeConst ScalarParam {} = pure ()
-    freeConst (MemParam name space) = unRefMem [C.cexp|ctx->constants->$id:name|] space
+    freeConst (MemParam name space) =
+      unRefMem [C.cexp|ctx->constants->$id:name|] space $ pure [C.cstm|err = 1;|]
 
     getConst (ScalarParam name bt) = do
       let ctp = primTypeToCType bt

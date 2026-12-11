@@ -7,6 +7,7 @@
 module Futhark.IR.SegOp
   ( SegOp (..),
     segLevel,
+    setSegLevel,
     segBody,
     segSpace,
     typeCheckSegOp,
@@ -32,7 +33,7 @@ module Futhark.IR.SegOp
     SegOpMapper (..),
     identitySegOpMapper,
     mapSegOpM,
-    traverseSegOpStms,
+    traverseSegOpBodies,
 
     -- * Simplification
     simplifySegOp,
@@ -380,6 +381,17 @@ segLevel (SegRed lvl _ _ _ _) = lvl
 segLevel (SegScan lvl _ _ _ _ _) = lvl
 segLevel (SegHist lvl _ _ _ _) = lvl
 
+-- | set the level of a 'SegOp'.
+setSegLevel :: SegOp lvl rep -> lvl -> SegOp lvl rep
+setSegLevel (SegMap _ space ts body) lvl =
+  SegMap lvl space ts body
+setSegLevel (SegRed _ space ts body ops) lvl =
+  SegRed lvl space ts body ops
+setSegLevel (SegScan _ space ts body ops post_op) lvl =
+  SegScan lvl space ts body ops post_op
+setSegLevel (SegHist _ space ts body ops) lvl =
+  SegHist lvl space ts body ops
+
 -- | The space of a 'SegOp'.
 segSpace :: SegOp lvl rep -> SegSpace
 segSpace (SegMap _ lvl _ _) = lvl
@@ -726,19 +738,18 @@ instance RephraseOp (SegOp lvl) where
       onOp (HistOp w rf arrs nes shape op) =
         HistOp w rf arrs nes shape <$> rephraseLambda r op
 
--- | A helper for defining 'TraverseOpStms'.
-traverseSegOpStms :: (Monad m) => OpStmsTraverser m (SegOp lvl rep) rep
-traverseSegOpStms f segop = mapSegOpM mapper segop
+-- | A helper for defining 'TraverseOpBodies'.
+traverseSegOpBodies :: forall m lvl rep. (Monad m) => OpBodyTraverser m (SegOp lvl rep) rep
+traverseSegOpBodies f segop = mapSegOpM mapper segop
   where
     seg_scope = scopeOfSegSpace (segSpace segop)
+    f' :: (IsResult res) => Scope rep -> GBody rep res -> m (GBody rep res)
     f' scope = f (seg_scope <> scope)
     mapper =
       identitySegOpMapper
-        { mapOnSegBinOpLambda = traverseLambdaStms f',
-          mapOnSegOpBody = onBody
+        { mapOnSegBinOpLambda = traverseLambdaBodies f',
+          mapOnSegOpBody = f seg_scope
         }
-    onBody (Body dec stms res) =
-      Body dec <$> f seg_scope stms <*> pure res
 
 instance
   (ASTRep rep, Substitute lvl) =>
@@ -965,7 +976,16 @@ instance (ASTRep rep) => ST.IndexOp (SegOp lvl rep) where
 
 instance (ASTConstraints lvl) => IsOp (SegOp lvl) where
   cheapOp _ = False
-  safeOp _ = True
+  safeOp op = safeStms (segBody op) && all safeStms (segOpLambdaBodies op)
+    where
+      safeStms = all (safeExp . stmExp) . bodyStms
+      segOpLambdaBodies (SegMap {}) = []
+      segOpLambdaBodies (SegRed _ _ _ _ ops) =
+        map (lambdaBody . segBinOpLambda) ops
+      segOpLambdaBodies (SegScan _ _ _ _ ops post_op) =
+        lambdaBody (segPostOpLambda post_op) : map (lambdaBody . segBinOpLambda) ops
+      segOpLambdaBodies (SegHist _ _ _ _ ops) =
+        map (lambdaBody . histOp) ops
   opDependencies op = replicate (length (segOpType op)) (freeIn op)
 
 --- Simplification
@@ -1003,8 +1023,8 @@ segOpBlocker space = do
     -- Hoisting out slicing is useless and potentially dangerous, as protecting
     -- it can cause nonuniform parallelism.
     isSlice _ _ (Let _ _ (BasicOp (Index _ slice))) =
-      sliceShape slice /= mempty
-    isSlice _ _ _ = False
+      Engine.blockWhen $ sliceShape slice /= mempty
+    isSlice _ _ _ = Engine.NoBlock
 
 -- | We are willing to hoist potentially unsafe statements out of segops, but
 -- they must be protected by adding a branch on top of them.
@@ -1061,7 +1081,7 @@ simplifyLambda ::
   Engine.SimpleM rep (Lambda (Wise rep), Stms (Wise rep))
 simplifyLambda bound = Engine.blockMigrated . Engine.simplifyLambda bound
 
-segSpaceSymbolTable :: (ASTRep rep) => SegSpace -> ST.SymbolTable rep -> ST.SymbolTable rep
+segSpaceSymbolTable :: SegSpace -> ST.SymbolTable rep -> ST.SymbolTable rep
 segSpaceSymbolTable (SegSpace flat gtids_and_dims) st =
   foldl' f (ST.insertFreeVar flat (IndexName Int64) st) gtids_and_dims
   where
@@ -1183,7 +1203,7 @@ segOpRules =
   ruleBook [RuleOp segOpRuleTopDown] [RuleOp segOpRuleBottomUp]
 
 segOpRuleTopDown ::
-  (HasSegOp rep, BuilderOps rep, Buildable rep) =>
+  (HasSegOp rep, BuilderOps rep, Buildable rep, Aliased rep) =>
   TopDownRuleOp rep
 segOpRuleTopDown vtable pat dec op
   | Just op' <- asSegOp op =
@@ -1214,7 +1234,7 @@ kernelBodyDependencies deps kbody =
         (bodyResult kbody)
 
 topDownSegOp ::
-  (HasSegOp rep, BuilderOps rep, Buildable rep) =>
+  (HasSegOp rep, BuilderOps rep, Buildable rep, Aliased rep) =>
   ST.SymbolTable rep ->
   Pat (LetDec rep) ->
   StmAux (ExpDec rep) ->
@@ -1230,7 +1250,7 @@ topDownSegOp vtable (Pat kpes) dec (SegMap lvl space ts (Body _ kstms kres)) = S
   when (kres == kres') cannotSimplify
 
   kbody <- mkBodyM kstms kres'
-  addStm $ Let (Pat kpes') dec $ Op $ segOp $ SegMap lvl space ts' kbody
+  auxing dec . letBind (Pat kpes') $ Op $ segOp $ SegMap lvl space ts' kbody
   where
     isInvariant Constant {} = True
     isInvariant (Var v) = isJust $ ST.lookup v vtable
@@ -1261,7 +1281,7 @@ topDownSegOp _ (Pat pes) _ (SegRed lvl space ts kbody ops)
           (red_pes', red_ts', red_res') = unzip3 $ concat aux
           pes' = red_pes' ++ map_pes
           ts' = red_ts' ++ map_ts
-          kbody' = kbody {bodyResult = red_res' ++ map_res}
+      kbody' <- mkBodyM (bodyStms kbody) (red_res' ++ map_res)
       letBind (Pat pes') $ Op $ segOp $ SegRed lvl space ts' kbody' ops'
   where
     (red_pes, map_pes) = splitAt (segBinOpResults ops) pes
@@ -1303,13 +1323,17 @@ topDownSegOp _ (Pat pes) _ (SegRed lvl space ts kbody ops)
             op1_aux ++ op2_aux
           )
 
--- Remove unused kernelBody result in SegScan.
+-- Remove unused kernelBody result in SegScan.  The statements computing them
+-- are moved into the post lambda, which may only consume its parameters, so
+-- this is not done if the kernel body consumes anything.
 topDownSegOp _ pat aux op
   | SegScan lvl space ts kbody seg_op post_op <- op,
+    consumedInBody kbody == mempty,
     -- Figure out which of the names in 'pat' are used...
-    Just (new_kbody, new_ts, m_new_post_op) <-
+    Just (new_res, new_ts, m_new_post_op) <-
       newKbodyPostOp kbody ts seg_op post_op = Simplify $ do
       new_post_op <- m_new_post_op
+      new_kbody <- mkBodyM (bodyStms kbody) new_res
       auxing aux
         . letBind pat
         . Op
@@ -1319,7 +1343,7 @@ topDownSegOp _ pat aux op
     newKbodyPostOp kbody ts seg_op post_op =
       if null sub_map_res_ts_pars
         then Nothing
-        else Just (new_kbody, new_ts, new_post_op)
+        else Just (new_res, new_ts, new_post_op)
       where
         res = bodyResult kbody
         post_lam = segPostOpLambda post_op
@@ -1330,7 +1354,6 @@ topDownSegOp _ pat aux op
             [Ident (paramName p) t]
             (BasicOp $ SubExp $ kernelResultSubExp r)
 
-        new_kbody = kbody {bodyResult = new_res}
         new_post_op = do
           let sub_res = map (\(r, _, _, _) -> r) sub_map_res_ts_pars
           temp_body <- renameBody $ kbody {bodyResult = sub_res}
@@ -1403,7 +1426,7 @@ bottomUpSegOp (_vtable, used) (Pat kpes) aux (SegScan lvl space kts body ops (Se
       postlam' <- mkLambda (lambdaParams postlam) $ do
         addStms $ bodyStms $ lambdaBody postlam
         pure res'
-      addStm $ Let (Pat kpes') aux $ Op $ segOp $ SegScan lvl space kts body ops (SegPostOp postlam')
+      auxing aux . letBind (Pat kpes') $ Op $ segOp $ SegScan lvl space kts body ops (SegPostOp postlam')
   | otherwise = Skip
   where
     keep (pe, _) = patElemName pe `UT.used` used
@@ -1413,7 +1436,7 @@ bottomUpSegOp (_vtable, used) (Pat kpes) dec segop
   | (_, kpes', kts', kres') <- unzip4 $ filter keep $ zip4 [0 ..] kpes kts kres,
     kpes' /= kpes = Simplify $ do
       kbody' <- localScope (scopeOfSegSpace space) $ mkBodyM kstms kres'
-      addStm $ Let (Pat kpes') dec $ Op $ segOp $ mk_segop kts' kbody'
+      auxing dec . letBind (Pat kpes') $ Op $ segOp $ mk_segop kts' kbody'
   where
     space = segSpace segop
     (kts, Body _ kstms kres, num_nonmap_results, mk_segop) =
@@ -1437,7 +1460,7 @@ bottomUpSegOp (vtable, _used) (Pat kpes) dec segop = Simplify $ do
   kbody' <-
     localScope (scopeOfSegSpace space) $ mkBodyM kstms' kres'
 
-  addStm $ Let (Pat kpes') dec $ Op $ segOp $ mk_segop kts' kbody'
+  auxing dec . letBind (Pat kpes') $ Op $ segOp $ mk_segop kts' kbody'
   where
     (kts, Body _ kstms kres, num_nonmap_results, mk_segop) =
       segOpGuts segop

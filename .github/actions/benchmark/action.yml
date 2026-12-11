@@ -15,6 +15,14 @@ inputs:
     description: 'Options to pass to srun'
     required: false
     default: ''
+  wrapper:
+    description: 'Command prefix for running the benchmarks (e.g. numactl)'
+    required: false
+    default: ''
+  exclude:
+    description: 'Comma-separated list of nodes that srun must not use'
+    required: false
+    default: 'hendrixgpu04fl'
 runs:
   using: "composite"
   steps:
@@ -33,12 +41,13 @@ runs:
           hostname
           module unload cuda
           module load cuda/12.2
-          futhark bench futhark-benchmarks \
+          ${{inputs.wrapper}} futhark bench futhark-benchmarks \
             --backend ${{inputs.backend}} \
             --exclude no_${{inputs.system}} \
             --json futhark-${{inputs.backend}}-${{inputs.system}}-$GITHUB_SHA.json \
             --ignore-files /lib/ ${{inputs.futhark-options}}
         slurm-options: --time=0-02:00:00 ${{inputs.slurm-options}}
+        exclude: ${{inputs.exclude}}
 
     - uses: actions/upload-artifact@v5
       with:

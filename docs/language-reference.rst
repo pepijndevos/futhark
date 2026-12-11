@@ -598,8 +598,13 @@ in natural text.
   **Associativity**  **Operators**
   =================  =============
   left               ``,``
-  left               ``:``, ``:>``
+  right              ``:``, ``:>``
+  $right             ``...``, ``..<``, ``..>``, ``..``
   left               ```symbol```
+  right              ``->``
+  left               ``with``
+  left               ``|>``
+  right              ``<|``
   left               ``||``
   left               ``&&``
   left               ``<=`` ``>=`` ``>`` ``<`` ``==`` ``!=`` ``!`` ``=``
@@ -607,9 +612,6 @@ in natural text.
   left               ``<<`` ``>>``
   left               ``+`` ``-``
   left               ``*`` ``/`` ``%`` ``//`` ``%%``
-  left               ``|>``
-  right              ``<|``
-  right              ``->``
   left               ``**``
   left               juxtaposition
   =================  =============
@@ -717,11 +719,13 @@ It is generally a bad idea for ``s`` to be non-constant.
 Slicing of multiple dimensions can be done by separating with commas,
 and may be intermixed freely with indexing.
 
-If ``s`` is elided it defaults to ``1``.  If ``i`` or ``j`` is elided, their
-value depends on the sign of ``s``.  If ``s`` is positive, ``i`` become ``0``
-and ``j`` become the length of the array.  If ``s`` is negative, ``i`` becomes
-the length of the array minus one, and ``j`` becomes minus one.  This means that
-``a[::-1]`` is the reverse of the array ``a``.
+If ``s`` is elided it defaults to ``1``. If ``i`` or ``j`` is elided, their
+value depends on the sign of ``s``. If ``s`` is positive, ``i`` becomes ``0`` and
+``j`` becomes the length of the array. If ``s`` is negative, ``i`` becomes the
+length of the array minus one, and ``j`` becomes minus one. This means that
+``a[::-1]`` is the reverse of the array ``a``, and that ``a[:]`` retrieves the
+entire dimension - this is only useful when slicing multiple dimensions. Note
+that ``a[::]`` is not syntactically valid.
 
 In the general case, the size of the array produced by a slice is
 unknown (see `Size types`_).  In a few cases, the size is known
@@ -756,50 +760,55 @@ code.
 ``x..y...z``
 ............
 
-Construct a signed integer array whose first element is ``x`` and
-which proceeds with a stride of ``y-x`` until reaching ``z``
-(inclusive). The ``..y`` part can be elided in which case a stride of
-``1`` is used. All components must be of the same unsigned integer
-type.
+Construct an integer array whose first element is ``x`` and which proceeds with
+a stride of ``y-x`` until reaching ``z`` (inclusive). The ``..y`` part can be
+elided in which case a stride of ``1`` is used. All components must be of the
+same integer type.
 
-A run-time error occurs if ``z`` is less than ``x`` or ``y``, or if
-``x`` and ``y`` are the same value.
+A run-time error occurs in the following cases:
 
-In the general case, the size of the array produced by a range is
-unknown (see `Size types`_).  In a few cases, the size is known
-statically:
+  * if ``y > x`` and ``z < x``.
 
-  * ``0..<n`` has size ``n``.
+  * if ``y < x`` and ``z > x``.
 
-  * ``0..1..<n`` has size ``n``.
+  * if ``y == x``.
 
-  * ``1..2...n`` has size ``n``
+In the general case, the size of the array produced by a range is unknown (see
+`Size types`_). In some cases, the size is known statically when the elements
+are of type ``i64``:
+
+  * ``1..2...n`` has size ``n``.
+
+  * ``x...z`` has size ``z-x+1``.
 
 .. _range_upto:
 
 ``x..y..<z``
 ............
 
-Construct a signed integer array whose first elements is ``x``, and
-which proceeds upwards with a stride of ``y-x`` until reaching ``z``
-(exclusive).  The ``..y`` part can be elided in which case a stride of
-1 is used.  A run-time error occurs if ``z`` is less than ``x`` or
-``y``, or if ``x`` and ``y`` are the same value.
+Construct an integer array whose first element is ``x``, and which proceeds
+upwards with a stride of ``y-x`` until reaching ``z`` (exclusive). The ``..y``
+part can be elided in which case a stride of 1 is used.
 
-  * ``0..1..<n`` has size ``n``
+A run-time error occurs if ``z < x`` or if ``y <= x``.
 
-  * ``0..<n`` has size ``n``
+In some cases, the size is known statically when the elements are of type
+``i64``:
 
-This holds only if ``n`` is a variable or constant.
+  * ``0..1..<n`` has size ``n``.
+
+  * ``0..<n`` has size ``n``.
+
+  * ``x..<z`` has size ``z-x``.
 
 ``x..y..>z``
 ...............
 
-Construct a signed integer array whose first elements is ``x``, and
-which proceeds downwards with a stride of ``y-x`` until reaching ``z``
-(exclusive).  The ``..y`` part can be elided in which case a stride of
--1 is used.  A run-time error occurs if ``z`` is greater than ``x`` or
-``y``, or if ``x`` and ``y`` are the same value.
+Construct an integer array whose first element is ``x``, and which proceeds
+downwards with a stride of ``y-x`` until reaching ``z`` (exclusive). The ``..y``
+part can be elided in which case a stride of ``-1`` is used.
+
+A run-time error occurs if ``z > x`` or if ``y >= x``.
 
 ``e.f``
 ........
@@ -838,16 +847,15 @@ The predefined operators and their semantics are:
 
   ``*``, ``/``, ``%``, ``+``, ``-``
 
-    The usual arithmetic operators, defined for all numeric types.
-    Note that ``/`` and ``%`` rounds towards negative infinity when
-    used on integers - this is different from in C.
+    The usual arithmetic operators, defined for all numeric types. Note that
+    ``/`` on integers and ``%`` on all numeric types rounds towards negative
+    infinity - this is different from in C.
 
   ``^``, ``&``, ``|``, ``>>``, ``<<``
 
-    Bitwise operators, respectively bitwise xor, and, or, arithmetic
-    shift right and left, and logical shift right.  **Shifting is
-    undefined if the right operand is negative, or greater than or
-    equal to the length in bits of the left operand.**
+    Bitwise operators on integers, respectively bitwise xor, and, or, arithmetic
+    shift right and left, and logical shift right. The shift count is taken
+    modulo the bit width of the integer type.
 
     Note that, unlike in C, bitwise operators have *higher* priority
     than arithmetic operators.  This means that ``x & y == z`` is
@@ -1720,6 +1728,9 @@ function arrow::
 
   val evens [n]: [n]i32 -> []i32
 
+When refining an abstract type with ``with``, the new type must not be more
+lifted than the abstract type.
+
 .. _other-files:
 
 Referencing Other Files
@@ -1768,12 +1779,13 @@ An expression, declaration, pattern, or module type spec can be prefixed with an
 attribute, written as ``#[attr]``. This may affect how it is treated by the
 compiler or other tools. In no case will attributes affect or change the
 *semantics* of a program, but it may affect how well it compiles and runs (or in
-some cases, whether it compiles or runs at all). Unknown attributes are silently
-ignored. Most have no effect in the interpreter. An attribute can be either an
-*atom*, written as an identifier or number, or *compound*, consisting of an
-identifier and a comma-separated sequence of attributes. The latter is used for
-grouping and encoding of more complex information. An identifier prefixed with a
-``$`` must be the name of a term variable in scope.
+some cases, whether it compiles or runs at all). Unknown attributes are usually
+ignored silently, but may in some cases cause a warning. Most have no effect in
+the interpreter. An attribute can be either an *atom*, written as an identifier
+or number, or *compound*, consisting of an identifier and a comma-separated
+sequence of attributes. The latter is used for grouping and encoding of more
+complex information. An identifier prefixed with a ``$`` must be the name of a
+term variable in scope.
 
 Expression attributes
 ~~~~~~~~~~~~~~~~~~~~~
@@ -1839,29 +1851,35 @@ supporting irregular flattening.
 ``flattening(no_outer)``
 ........................
 
-When using incremental flattening, do not generate the "only outer
-parallelism" version for the attributed SOACs.
+During incremental flattening, do not generate the version that exploits only
+outermost parallelism.
 
 ``flattening(no_intra)``
 ........................
 
-When using incremental flattening, do not generate the "intra-block
-parallelism" version for the attributed SOACs.
+During incremental flattening, do not generate the version that maps outermost
+parallelism onto GPU thread blocks.
+
+``flattening(only_outer)``
+..........................
+
+During incremental flattening, only generate the version that exploits outermost
+parallelism and sequentialises inner parallelism.
 
 ``flattening(only_intra)``
 ..........................
 
-When using incremental flattening, *only* generate the "intra-block
-parallelism" version of the attributed SOACs.  **Beware**: the
-resulting program will fail to run if the inner parallelism does not
-fit on the device.
+During incremental flattening, *only* generate the version that maps outermost
+parallelism onto GPU thread blocks.
 
-``flattening(only_inner)``
+**Beware**: the resulting program will fail to run if the inner parallelism does
+not fit on the device.
+
+``flattening(only_full)``
 ..........................
 
-When using incremental flattening, do not generate multiple versions
-for this SOAC, but do exploit inner parallelism (which may give rise
-to multiple versions at deeper levels).
+During incremental flattening, generate only the fully flattened version. Any
+versioning attributes inside the SOAC are ignored.
 
 ``noinline``
 ............
@@ -1887,11 +1905,6 @@ completely undefined until they are updated with a ``scatter`` or similar.
 
 Turn the outer parallelism in the attributed SOAC sequential, but
 preserve any inner parallelism.
-
-``sequential_inner``
-....................
-
-Exploit only outer parallelism in the attributed SOAC.
 
 ``unroll``
 ..........
@@ -1969,3 +1982,25 @@ Spec attributes
 No spec attributes are currently supported by the compiler itself,
 although they are syntactically permitted and may be used by other
 tools.
+
+.. _floating-point:
+
+Floating-point numbers
+----------------------
+
+Futhark strives for IEEE 754 compliance, including correct handling of
+infinities, NaN, and negative zero. However, the compiler backends do not try to
+cover up defects in the target platform, except when that can be done with
+negligible overhead. As a result, you may find that Futhark programs produce
+different results on different machines.
+
+Further, whilst floating-point arithmetic is not associative, it is fairly
+common to perform parallel reductions using floating-point summation or
+addition. Since the precise operation ordering can then vary between different
+machines, this also means results may not be fully portable.
+
+When a system does not implement half-precision floating point numbers (``f16``)
+natively, Futhark emulates these, typically with ``f32`` numbers, possibly
+without rounding in between operations. This means the numerical behaviour will
+be "better" than with true half-precision numbers. Arrays of ``f16`` numbers
+still require only two bytes per element.

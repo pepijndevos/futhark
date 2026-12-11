@@ -60,7 +60,8 @@ module Language.Futhark.Primitive
     doMul,
     doSDiv,
     doSMod,
-    doPow,
+    doSPow,
+    doUPow,
 
     -- ** Conversion Operations
     doConvOp,
@@ -123,13 +124,12 @@ import Data.Bits
     countLeadingZeros,
     countTrailingZeros,
     popCount,
-    shift,
+    shiftL,
     shiftR,
     xor,
     (.&.),
     (.|.),
   )
-import Data.Fixed (mod') -- Weird location.
 import Data.Int (Int16, Int32, Int64, Int8)
 import Data.List qualified as L
 import Data.Map qualified as M
@@ -140,6 +140,7 @@ import Futhark.Util (convFloat)
 import Futhark.Util.CMath
 import Futhark.Util.Pretty
 import GHC.Exts (Double (D#), Float (F#), fmaddDouble#, fmaddFloat#)
+import GHC.Float (castFloatToWord32, castWord32ToFloat)
 import Numeric (log1p)
 import Numeric.Half
 import Prelude hiding (id, (.))
@@ -270,35 +271,23 @@ data FloatValue
   deriving (Show)
 
 instance Eq FloatValue where
-  Float16Value x == Float16Value y = isNaN x && isNaN y || x == y
-  Float32Value x == Float32Value y = isNaN x && isNaN y || x == y
-  Float64Value x == Float64Value y = isNaN x && isNaN y || x == y
-  _ == _ = False
+  x == y = compare x y == EQ
 
--- The derived Ord instance does not handle NaNs correctly.
+-- | A lawful instance that handles NaNs and the sign of zero explicitly. For
+-- IEEE comparison (used for constant folding), see 'doFCmpLt' and 'doFCmpLe'.
 instance Ord FloatValue where
-  Float16Value x <= Float16Value y = x <= y
-  Float32Value x <= Float32Value y = x <= y
-  Float64Value x <= Float64Value y = x <= y
-  Float16Value _ <= Float32Value _ = True
-  Float16Value _ <= Float64Value _ = True
-  Float32Value _ <= Float16Value _ = False
-  Float32Value _ <= Float64Value _ = True
-  Float64Value _ <= Float16Value _ = False
-  Float64Value _ <= Float32Value _ = False
+  compare (Float16Value x) (Float16Value y) = compareFloat x y
+  compare (Float32Value x) (Float32Value y) = compareFloat x y
+  compare (Float64Value x) (Float64Value y) = compareFloat x y
+  compare x y = compare (floatValueType x) (floatValueType y)
 
-  Float16Value x < Float16Value y = x < y
-  Float32Value x < Float32Value y = x < y
-  Float64Value x < Float64Value y = x < y
-  Float16Value _ < Float32Value _ = True
-  Float16Value _ < Float64Value _ = True
-  Float32Value _ < Float16Value _ = False
-  Float32Value _ < Float64Value _ = True
-  Float64Value _ < Float16Value _ = False
-  Float64Value _ < Float32Value _ = False
-
-  (>) = flip (<)
-  (>=) = flip (<=)
+compareFloat :: (RealFloat a) => a -> a -> Ordering
+compareFloat x y
+  | isNaN x, isNaN y = EQ
+  | isNaN x = GT
+  | isNaN y = LT
+  | x == 0, y == 0 = compare (isNegativeZero y) (isNegativeZero x)
+  | otherwise = compare x y
 
 instance Pretty FloatValue where
   pretty (Float16Value v)
@@ -319,7 +308,7 @@ instance Pretty FloatValue where
 
 -- | Create a t'FloatValue' from a type and a 'Rational'.
 floatValue :: (Real num) => FloatType -> num -> FloatValue
-floatValue Float16 = Float16Value . fromRational . toRational
+floatValue Float16 = Float16Value . rationalToHalf . toRational
 floatValue Float32 = Float32Value . fromRational . toRational
 floatValue Float64 = Float64Value . fromRational . toRational
 
@@ -466,19 +455,20 @@ data BinOp
     SCeilDiv IntType Safety
   | -- | Floating-point division.
     FDiv FloatType
-  | -- | Floating-point modulus.
+  | -- | Floating-point modulus.  Rounds the quotient towards
+    -- negative infinity; the counterpart to 'SMod'.
     FMod FloatType
-  | -- | Unsigned integer modulus; the countepart to 'UDiv'.
+  | -- | Unsigned integer modulus; the counterpart to 'UDiv'.
     UMod IntType Safety
-  | -- | Signed integer modulus; the countepart to 'SDiv'.
+  | -- | Signed integer modulus; the counterpart to 'SDiv'.
     SMod IntType Safety
   | -- | Signed integer division.  Rounds towards zero.  This
     -- corresponds to the @sdiv@ instruction in LLVM and
     -- integer division in C.
     SQuot IntType Safety
-  | -- | Signed integer division.  Rounds towards zero.  This
-    -- corresponds to the @srem@ instruction in LLVM and
-    -- integer modulo in C.
+  | -- | Signed integer remainder.  Rounds the quotient towards
+    -- zero.  This corresponds to the @srem@ instruction in LLVM and
+    -- integer remainder in C.
     SRem IntType Safety
   | -- | Returns the smallest of two signed integers.
     SMin IntType
@@ -492,11 +482,13 @@ data BinOp
     UMax IntType
   | -- | Returns the greatest of two floating-point numbers.
     FMax FloatType
-  | -- | Left-shift.
+  | -- | Left-shift.  The shift amount is masked to the bit width.
     Shl IntType
-  | -- | Logical right-shift, zero-extended.
+  | -- | Logical right-shift, zero-extended.  The shift amount is
+    -- masked to the bit width.
     LShr IntType
-  | -- | Arithmetic right-shift, sign-extended.
+  | -- | Arithmetic right-shift, sign-extended.  The shift amount is
+    -- masked to the bit width.
     AShr IntType
   | -- | Bitwise and.
     And IntType
@@ -504,8 +496,11 @@ data BinOp
     Or IntType
   | -- | Bitwise exclusive-or.
     Xor IntType
-  | -- | Integer exponentiation.
-    Pow IntType
+  | -- | Signed integer exponentiation.  Undefined for negative
+    -- exponents.
+    SPow IntType
+  | -- | Unsigned integer exponentiation.
+    UPow IntType
   | -- | Floating-point exponentiation.
     FPow FloatType
   | -- | Boolean and - not short-circuiting.
@@ -629,7 +624,8 @@ allBinOps =
       map And allIntTypes,
       map Or allIntTypes,
       map Xor allIntTypes,
-      map Pow allIntTypes,
+      map SPow allIntTypes,
+      map UPow allIntTypes,
       map FPow allFloatTypes,
       [LogAnd, LogOr]
     ]
@@ -714,11 +710,26 @@ doSSignum v = intValue (intValueType v) $ signum $ intToInt64 v
 doUSignum :: IntValue -> IntValue
 doUSignum v = intValue (intValueType v) $ signum $ intToWord64 v
 
--- | @fsignum(-2.0)@ = -1.0.
+-- | @fsignum(-2.0)@ = -1.0. Both zeroes give positive zero.
 doFSignum :: FloatValue -> FloatValue
-doFSignum (Float16Value v) = Float16Value $ signum v
-doFSignum (Float32Value v) = Float32Value $ signum v
-doFSignum (Float64Value v) = Float64Value $ signum v
+doFSignum (Float16Value v) = Float16Value $ fsignum v
+doFSignum (Float32Value v) = Float32Value $ fsignum v
+doFSignum (Float64Value v) = Float64Value $ fsignum v
+
+fsignum :: (RealFloat a) => a -> a
+fsignum x
+  | isNaN x = x
+  | x > 0 = 1
+  | x < 0 = -1
+  | otherwise = 0
+
+-- | Like 'atan2', but with C's result when both arguments are
+-- infinite, where 'atan2' gives NaN.
+atan2C :: (RealFloat a) => a -> a -> a
+atan2C y x
+  | isInfinite y && isInfinite x =
+      (if x > 0 then pi / 4 else 3 * pi / 4) * signum y
+  | otherwise = atan2 y x
 
 -- | Apply a 'BinOp' to an operand.  Returns 'Nothing' if the
 -- application is mistyped, or outside the domain (e.g. division by
@@ -735,7 +746,7 @@ doBinOp UCeilDiv {} = doRiskyIntBinOp doUCeilDiv
 doBinOp SDiv {} = doRiskyIntBinOp doSDiv
 doBinOp SCeilDiv {} = doRiskyIntBinOp doSCeilDiv
 doBinOp FDiv {} = doFloatBinOp (/) (/) (/)
-doBinOp FMod {} = doFloatBinOp mod' mod' mod'
+doBinOp FMod {} = doFloatBinOp floatMod floatMod floatMod
 doBinOp UMod {} = doRiskyIntBinOp doUMod
 doBinOp SMod {} = doRiskyIntBinOp doSMod
 doBinOp SQuot {} = doRiskyIntBinOp doSQuot
@@ -747,6 +758,7 @@ doBinOp FMin {} = doFloatBinOp fmin fmin fmin
     fmin x y
       | isNaN x = y
       | isNaN y = x
+      | x == 0 && y == 0 = if isNegativeZero x then x else y
       | otherwise = min x y
 doBinOp SMax {} = doIntBinOp doSMax
 doBinOp UMax {} = doIntBinOp doUMax
@@ -755,6 +767,7 @@ doBinOp FMax {} = doFloatBinOp fmax fmax fmax
     fmax x y
       | isNaN x = y
       | isNaN y = x
+      | x == 0 && y == 0 = if isNegativeZero x then y else x
       | otherwise = max x y
 doBinOp Shl {} = doIntBinOp doShl
 doBinOp LShr {} = doIntBinOp doLShr
@@ -762,7 +775,8 @@ doBinOp AShr {} = doIntBinOp doAShr
 doBinOp And {} = doIntBinOp doAnd
 doBinOp Or {} = doIntBinOp doOr
 doBinOp Xor {} = doIntBinOp doXor
-doBinOp Pow {} = doRiskyIntBinOp doPow
+doBinOp SPow {} = doRiskyIntBinOp doSPow
+doBinOp UPow {} = doIntBinOp doUPow
 doBinOp FPow {} = doFloatBinOp (**) (**) (**)
 doBinOp LogAnd {} = doBoolBinOp (&&)
 doBinOp LogOr {} = doBoolBinOp (||)
@@ -860,17 +874,39 @@ doSCeilDiv v1 v2
         negate $
           negate (valueIntegral v1) `div` (valueIntegral v2 :: Integer)
 
--- | Unsigned integer modulus; the countepart to 'UDiv'.
+-- | Unsigned integer modulus; the counterpart to 'UDiv'.
 doUMod :: IntValue -> IntValue -> Maybe IntValue
 doUMod v1 v2
   | zeroIshInt v2 = Nothing
   | otherwise = Just $ intValue (intValueType v1) $ intToWord64 v1 `mod` intToWord64 v2
 
--- | Signed integer modulus; the countepart to 'SDiv'.
+-- | Signed integer modulus; the counterpart to 'SDiv'.
 doSMod :: IntValue -> IntValue -> Maybe IntValue
 doSMod v1 v2
   | zeroIshInt v2 = Nothing
   | otherwise = Just $ intValue (intValueType v1) $ intToInt64 v1 `mod` intToInt64 v2
+
+-- | Floating-point modulus. The quotient is rounded towards negative infinity,
+-- so the result has the sign of the divisor, or is NaN. This is C's @fmod@
+-- followed by a correction, matching @fmod32@ and friends in the C runtime.
+floatMod :: (RealFloat a) => a -> a -> a
+floatMod x y
+  | r == 0 = if y < 0 || isNegativeZero y then -0 else 0
+  | (r < 0) /= (y < 0) = r + y
+  | otherwise = r
+  where
+    r = floatRem x y
+
+-- | C's @fmod@: the remainder of division rounded towards zero, with the sign
+-- of the dividend.
+floatRem :: (RealFloat a) => a -> a -> a
+floatRem x y
+  | isNaN x || isNaN y || isInfinite x || y == 0 = 0 / 0
+  | isInfinite y = x
+  | otherwise =
+      let x' = toRational x
+          y' = toRational y
+       in fromRational $ x' - y' * fromInteger (truncate (x' / y'))
 
 -- | Signed integer division.  Rounds towards zero.
 -- This corresponds to the @sdiv@ instruction in LLVM, except that
@@ -906,17 +942,23 @@ doSMax v1 v2 = intValue (intValueType v1) $ intToInt64 v1 `max` intToInt64 v2
 doUMax :: IntValue -> IntValue -> IntValue
 doUMax v1 v2 = intValue (intValueType v1) $ intToWord64 v1 `max` intToWord64 v2
 
+-- | The shift amount for shifting the first operand by the second,
+-- masked to the bit width.
+shiftAmount :: IntValue -> IntValue -> Int
+shiftAmount v1 v2 =
+  fromIntegral (intToWord64 v2) .&. (8 * intByteSize (intValueType v1) - 1)
+
 -- | Left-shift.
 doShl :: IntValue -> IntValue -> IntValue
-doShl v1 v2 = intValue (intValueType v1) $ intToInt64 v1 `shift` intToInt v2
+doShl v1 v2 = intValue (intValueType v1) $ intToInt64 v1 `shiftL` shiftAmount v1 v2
 
 -- | Logical right-shift, zero-extended.
 doLShr :: IntValue -> IntValue -> IntValue
-doLShr v1 v2 = intValue (intValueType v1) $ intToWord64 v1 `shift` negate (intToInt v2)
+doLShr v1 v2 = intValue (intValueType v1) $ intToWord64 v1 `shiftR` shiftAmount v1 v2
 
 -- | Arithmetic right-shift, sign-extended.
 doAShr :: IntValue -> IntValue -> IntValue
-doAShr v1 v2 = intValue (intValueType v1) $ intToInt64 v1 `shift` negate (intToInt v2)
+doAShr v1 v2 = intValue (intValueType v1) $ intToInt64 v1 `shiftR` shiftAmount v1 v2
 
 -- | Bitwise and.
 doAnd :: IntValue -> IntValue -> IntValue
@@ -930,11 +972,15 @@ doOr v1 v2 = intValue (intValueType v1) $ intToWord64 v1 .|. intToWord64 v2
 doXor :: IntValue -> IntValue -> IntValue
 doXor v1 v2 = intValue (intValueType v1) $ intToWord64 v1 `xor` intToWord64 v2
 
--- | Signed integer exponentatation.
-doPow :: IntValue -> IntValue -> Maybe IntValue
-doPow v1 v2
+-- | Signed integer exponentiation.  Fails for negative exponents.
+doSPow :: IntValue -> IntValue -> Maybe IntValue
+doSPow v1 v2
   | negativeIshInt v2 = Nothing
-  | otherwise = Just $ intValue (intValueType v1) $ intToInt64 v1 ^ intToInt64 v2
+  | otherwise = Just $ doUPow v1 v2
+
+-- | Unsigned integer exponentiation.
+doUPow :: IntValue -> IntValue -> IntValue
+doUPow v1 v2 = intValue (intValueType v1) $ intToInt64 v1 ^ intToWord64 v2
 
 -- | Apply a 'ConvOp' to an operand.  Returns 'Nothing' if the
 -- application is mistyped.
@@ -1012,59 +1058,29 @@ doFPConv v Float16 = Float16Value $ floatToHalf v
 doFPConv v Float32 = Float32Value $ floatToFloat v
 doFPConv v Float64 = Float64Value $ floatToDouble v
 
--- | Minimum and maximum value of this signed integer type.
-signedMinMax :: (Num a) => IntType -> (a, a)
-signedMinMax Int8 =
-  ( fromIntegral (minBound :: Int8),
-    fromIntegral (maxBound :: Int8)
-  )
-signedMinMax Int16 =
-  ( fromIntegral (minBound :: Int16),
-    fromIntegral (maxBound :: Int16)
-  )
-signedMinMax Int32 =
-  ( fromIntegral (minBound :: Int32),
-    fromIntegral (maxBound :: Int32)
-  )
-signedMinMax Int64 =
-  ( fromIntegral (minBound :: Int64),
-    fromIntegral (maxBound :: Int64)
-  )
-
--- | Maximum value of this unsigned integer type.
-unsignedMax :: (Num a) => IntType -> a
-unsignedMax Int8 =
-  fromIntegral (maxBound :: Word8)
-unsignedMax Int16 =
-  fromIntegral (minBound :: Word16)
-unsignedMax Int32 =
-  fromIntegral (maxBound :: Word32)
-unsignedMax Int64 =
-  fromIntegral (maxBound :: Word64)
-
 -- | Convert a floating-point value to the nearest
 -- unsigned integer (rounding towards zero).
 doFPToUI :: FloatValue -> IntType -> IntValue
 doFPToUI v t =
   intValue t $
-    if v' < 0 || v' > high || isNaN v'
+    if v' < 0 || v' >= 2 ^ bits || isNaN v'
       then 0
-      else truncate v' :: Word64
+      else truncate v' :: Integer
   where
     v' = floatToDouble v
-    high = unsignedMax t
+    bits = 8 * intByteSize t :: Int
 
 -- | Convert a floating-point value to the nearest
 -- signed integer (rounding towards zero).
 doFPToSI :: FloatValue -> IntType -> IntValue
 doFPToSI v t =
   intValue t $
-    if v' < low || v' > high || isNaN v'
+    if v' < -(2 ^ (bits - 1)) || v' >= 2 ^ (bits - 1) || isNaN v'
       then 0
-      else truncate v' :: Word64
+      else truncate v' :: Integer
   where
     v' = floatToDouble v
-    (low, high) = signedMinMax t
+    bits = 8 * intByteSize t :: Int
 
 -- | Convert an unsigned integer to a floating-point value.
 doUIToFP :: IntValue -> FloatType -> FloatValue
@@ -1113,11 +1129,17 @@ doCmpSle = (<=)
 
 -- | Floating-point less than.
 doFCmpLt :: FloatValue -> FloatValue -> Bool
-doFCmpLt = (<)
+doFCmpLt (Float16Value x) (Float16Value y) = x < y
+doFCmpLt (Float32Value x) (Float32Value y) = x < y
+doFCmpLt (Float64Value x) (Float64Value y) = x < y
+doFCmpLt x y = x < y
 
 -- | Floating-point less than or equal.
 doFCmpLe :: FloatValue -> FloatValue -> Bool
-doFCmpLe = (<=)
+doFCmpLe (Float16Value x) (Float16Value y) = x <= y
+doFCmpLe (Float32Value x) (Float32Value y) = x <= y
+doFCmpLe (Float64Value x) (Float64Value y) = x <= y
+doFCmpLe x y = x <= y
 
 -- | Translate an t'IntValue' to 'Word64'.  This is guaranteed to fit.
 intToWord64 :: IntValue -> Word64
@@ -1133,48 +1155,32 @@ intToInt64 (Int16Value v) = fromIntegral v
 intToInt64 (Int32Value v) = fromIntegral v
 intToInt64 (Int64Value v) = fromIntegral v
 
--- | Careful - there is no guarantee this will fit.
-intToInt :: IntValue -> Int
-intToInt = fromIntegral . intToInt64
-
 floatToDouble :: FloatValue -> Double
-floatToDouble (Float16Value v)
-  | isInfinite v, v > 0 = 1 / 0
-  | isInfinite v, v < 0 = -1 / 0
-  | isNaN v = 0 / 0
-  | otherwise = fromRational $ toRational v
-floatToDouble (Float32Value v)
-  | isInfinite v, v > 0 = 1 / 0
-  | isInfinite v, v < 0 = -1 / 0
-  | isNaN v = 0 / 0
-  | otherwise = fromRational $ toRational v
+floatToDouble (Float16Value v) = convFloat v
+floatToDouble (Float32Value v) = convFloat v
 floatToDouble (Float64Value v) = v
 
 floatToFloat :: FloatValue -> Float
-floatToFloat (Float16Value v)
-  | isInfinite v, v > 0 = 1 / 0
-  | isInfinite v, v < 0 = -1 / 0
-  | isNaN v = 0 / 0
-  | otherwise = fromRational $ toRational v
+floatToFloat (Float16Value v) = convFloat v
 floatToFloat (Float32Value v) = v
-floatToFloat (Float64Value v)
-  | isInfinite v, v > 0 = 1 / 0
-  | isInfinite v, v < 0 = -1 / 0
-  | isNaN v = 0 / 0
-  | otherwise = fromRational $ toRational v
+floatToFloat (Float64Value v) = convFloat v
 
 floatToHalf :: FloatValue -> Half
 floatToHalf (Float16Value v) = v
-floatToHalf (Float32Value v)
-  | isInfinite v, v > 0 = 1 / 0
-  | isInfinite v, v < 0 = -1 / 0
-  | isNaN v = 0 / 0
-  | otherwise = fromRational $ toRational v
+floatToHalf (Float32Value v) = convFloat v
 floatToHalf (Float64Value v)
-  | isInfinite v, v > 0 = 1 / 0
-  | isInfinite v, v < 0 = -1 / 0
-  | isNaN v = 0 / 0
-  | otherwise = fromRational $ toRational v
+  | isNaN v || isInfinite v || v == 0 = convFloat v
+  | otherwise = rationalToHalf $ toRational v
+
+-- This can be replaced with fromRational once upstream is fixed:
+-- <https://github.com/ekmett/half/pull/47>
+rationalToHalf :: Rational -> Half
+rationalToHalf r
+  | isInfinite y || toRational y == r = toHalf y
+  | otherwise = toHalf $ castWord32ToFloat $ (.|. 1) $ castFloatToWord32 y - away
+  where
+    y = fromRational r :: Float
+    away = if abs (toRational y) > abs r then 1 else 0
 
 -- | The result type of a binary operator.
 binOpType :: BinOp -> PrimType
@@ -1201,7 +1207,8 @@ binOpType (AShr t) = IntType t
 binOpType (And t) = IntType t
 binOpType (Or t) = IntType t
 binOpType (Xor t) = IntType t
-binOpType (Pow t) = IntType t
+binOpType (SPow t) = IntType t
+binOpType (UPow t) = IntType t
 binOpType (FPow t) = FloatType t
 binOpType LogAnd = Bool
 binOpType LogOr = Bool
@@ -1405,7 +1412,11 @@ primFuns =
       f32 "floor32" floorFloat,
       f64 "floor64" floorDouble,
       --
-      f16_2 "nextafter16" (\x y -> convFloat $ nextafterf (convFloat x) (convFloat y)),
+      f16 "trunc16" $ convFloat . truncFloat . convFloat,
+      f32 "trunc32" truncFloat,
+      f64 "trunc64" truncDouble,
+      --
+      f16_2 "nextafter16" nextafter16,
       f32_2 "nextafter32" nextafterf,
       f64_2 "nextafter64" nextafter,
       --
@@ -1414,7 +1425,7 @@ primFuns =
           FloatType Float16,
           \case
             [FloatValue (Float16Value x), IntValue (Int32Value y)] ->
-              Just $ FloatValue $ Float16Value $ x * (2 ** fromIntegral y)
+              Just $ FloatValue $ Float16Value $ convFloat $ ldexpf (convFloat x) $ fromIntegral y
             _ -> Nothing
         )
       ),
@@ -1492,7 +1503,7 @@ primFuns =
           FloatType Float16,
           \case
             [FloatValue (Float16Value x), FloatValue (Float16Value y)] ->
-              Just $ FloatValue $ Float16Value $ atan2 x y
+              Just $ FloatValue $ Float16Value $ atan2C x y
             _ -> Nothing
         )
       ),
@@ -1501,7 +1512,7 @@ primFuns =
           FloatType Float32,
           \case
             [FloatValue (Float32Value x), FloatValue (Float32Value y)] ->
-              Just $ FloatValue $ Float32Value $ atan2 x y
+              Just $ FloatValue $ Float32Value $ atan2C x y
             _ -> Nothing
         )
       ),
@@ -1510,7 +1521,7 @@ primFuns =
           FloatType Float64,
           \case
             [FloatValue (Float64Value x), FloatValue (Float64Value y)] ->
-              Just $ FloatValue $ Float64Value $ atan2 x y
+              Just $ FloatValue $ Float64Value $ atan2C x y
             _ -> Nothing
         )
       ),
@@ -1519,7 +1530,7 @@ primFuns =
           FloatType Float16,
           \case
             [FloatValue (Float16Value x), FloatValue (Float16Value y)] ->
-              Just $ FloatValue $ Float16Value $ atan2 x y / pi
+              Just $ FloatValue $ Float16Value $ atan2C x y / pi
             _ -> Nothing
         )
       ),
@@ -1528,7 +1539,7 @@ primFuns =
           FloatType Float32,
           \case
             [FloatValue (Float32Value x), FloatValue (Float32Value y)] ->
-              Just $ FloatValue $ Float32Value $ atan2 x y / pi
+              Just $ FloatValue $ Float32Value $ atan2C x y / pi
             _ -> Nothing
         )
       ),
@@ -1537,7 +1548,7 @@ primFuns =
           FloatType Float64,
           \case
             [FloatValue (Float64Value x), FloatValue (Float64Value y)] ->
-              Just $ FloatValue $ Float64Value $ atan2 x y / pi
+              Just $ FloatValue $ Float64Value $ atan2C x y / pi
             _ -> Nothing
         )
       ),
@@ -1623,9 +1634,11 @@ primFuns =
       f16_3 "mad16" (\a b c -> a * b + c),
       f32_3 "mad32" (\a b c -> a * b + c),
       f64_3 "mad64" (\a b c -> a * b + c),
-      f16_3 "fma16" fma16,
+      -- Rounding the f64 fma to f16 is OK, as whenever the exact result doesn't
+      -- fit in f64, it is too close to c to be near an f16 rounding boundary.
+      f16_3 "fma16" (\a b c -> convFloat $ fma64 (convFloat a) (convFloat b) (convFloat c)),
       f32_3 "fma32" (\(F# a) (F# b) (F# c) -> F# (fmaddFloat# a b c)),
-      f64_3 "fma64" (\(D# a) (D# b) (D# c) -> D# (fmaddDouble# a b c))
+      f64_3 "fma64" fma64
     ]
       <> [ ( condFun t,
              ( [Bool, t, t],
@@ -1639,10 +1652,14 @@ primFuns =
          | t <- allPrimTypes
          ]
   where
-    fma16 a b c
-      | isNaN a || isInfinite a || isNaN b || isInfinite b = a * b + c
-      | isNaN c || isInfinite c = c
-      | otherwise = fromRational (toRational a * toRational b + toRational c)
+    fma64 (D# a) (D# b) (D# c) = D# (fmaddDouble# a b c)
+    nextafter16 :: Half -> Half -> Half
+    nextafter16 x y
+      | isNaN x || isNaN y = x + y
+      | x == y = y
+      | x == 0 = wordToHalf $ if y < 0 then 0x8001 else 1
+      | (y > x) == (x > 0) = wordToHalf $ halfToWord x + 1
+      | otherwise = wordToHalf $ halfToWord x - 1
     i8 s f = (s, ([IntType Int8], IntType Int32, i8PrimFun f))
     i16 s f = (s, ([IntType Int16], IntType Int32, i16PrimFun f))
     i32 s f = (s, ([IntType Int32], IntType Int32, i32PrimFun f))
@@ -1943,7 +1960,8 @@ instance Pretty BinOp where
   pretty (And t) = taggedI "and" t
   pretty (Or t) = taggedI "or" t
   pretty (Xor t) = taggedI "xor" t
-  pretty (Pow t) = taggedI "pow" t
+  pretty (SPow t) = taggedI "spow" t
+  pretty (UPow t) = taggedI "upow" t
   pretty (FPow t) = taggedF "fpow" t
   pretty LogAnd = "logand"
   pretty LogOr = "logor"

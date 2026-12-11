@@ -31,7 +31,9 @@ module Language.Futhark.TypeChecker.Terms.Monad
 
     -- * Primitive checking
     unifies,
+    checkExpForSize,
     checkTypeExpNonrigid,
+    checkTypeExpQuantified,
     lookupVar,
     lookupMod,
     typeSchemes,
@@ -39,6 +41,7 @@ module Language.Futhark.TypeChecker.Terms.Monad
 
     -- * Sizes
     isInt64,
+    hasBinding,
 
     -- * Control flow
     incLevel,
@@ -83,7 +86,7 @@ unusedSize p =
 
 data Checking
   = CheckingApply (Maybe (QualName VName)) Exp StructType StructType
-  | CheckingReturn ResType StructType
+  | CheckingReturn ResRetType StructType
   | CheckingAscription StructType StructType
   | CheckingLetGeneralise Name
   | CheckingParams (Maybe Name)
@@ -303,14 +306,14 @@ instance MonadUnify TermTypeM where
           </> "do not match."
 
 -- | Register the named parameters of arrows within a type as size parameters
--- ('ParamSize'), so that unification can reconstruct dependent function types
+-- ('BinderSize'), so that unification can reconstruct dependent function types
 -- by linking instantiated sizes to them (the connection between a binder and
 -- its uses is erased by the unsized pass). See Note [Size Inference] in
 -- Language.Futhark.TypeChecker.Terms.
 registerBinders :: Loc -> TypeBase Size o -> TermTypeM ()
 registerBinders loc (Scalar (Arrow _ pn _ ta (RetType _ tr))) = do
   case pn of
-    Named pv -> constrain pv $ ParamSize loc
+    Named pv -> constrain pv $ BinderSize loc
     Unnamed -> pure ()
   registerBinders loc ta
   registerBinders loc tr
@@ -365,7 +368,7 @@ replaceTyVarsWith absorbable loc orig_t = do
                   -- types) but only absorb existentials when absorbable.
                   -- See Note [Size Inference].
                   lift . forM_ (M.keys drepl) $ \d ->
-                    constrain d $ InstSize (if absorbable then Lifted else Unlifted) usage
+                    constrain d $ InstSize (InstTypeParam (if absorbable then Lifted else Unlifted)) usage
                   lift $ registerBinders (locOf loc) t'
                   modify $ M.insert v $ second (const NoMode) t'
                   pure t'
@@ -456,7 +459,7 @@ instTyVars loc names orig_t1 orig_t2 = do
                     -- These are canonical instantiated sizes, which
                     -- unification may determine to be existential.
                     lift $ forM_ (M.keys drepl) $ \d ->
-                      constrain d $ InstSize l usage
+                      constrain d $ InstSize (InstTypeParam l) usage
                     -- Named parameters of arrows inside the instantiated type
                     -- are registered as size parameters, such that unification
                     -- can reconstruct dependent function types by linking
@@ -505,10 +508,13 @@ instTypeScheme qn loc tparams scheme_t inferred = do
       TypeParamDim v _ -> do
         i <- incCounter
         v' <- newID $ mkTypeVarName (baseName v) i
-        -- The instantiation of a size parameter may turn out to be
-        -- an existential size, when the value whose type contains it
-        -- is returned from a function argument.
-        constrain v' . InstSize Lifted . mkUsage loc . docText $
+        -- The instantiation of a size parameter that is not witnessed by the
+        -- parameters cannot be an existential size. See Note [Size Inference]
+        -- in Language.Futhark.TypeChecker.Terms.
+        let src
+              | v `S.member` constructive = InstImplicitSizeParam
+              | otherwise = InstSizeParam v qn
+        constrain v' . InstSize src . mkUsage loc . docText $
           "instantiated size parameter of " <> dquotes (pretty qn)
         pure $ Just (v', (v, ExpSubst $ sizeFromName (qualName v') loc))
 
@@ -517,6 +523,10 @@ instTypeScheme qn loc tparams scheme_t inferred = do
       tpName TypeParamDim {} = Nothing
   t' <- instTyVars loc tp_names inferred $ applySubst (`lookup` substs) scheme_t
   pure (names, t')
+  where
+    constructive =
+      foldMap (fst . determineSizeWitnesses . toStruct . snd) . fst $
+        unfoldFunType scheme_t
 
 lookupQualNameEnv :: QualName VName -> TermTypeM (TermScope Size)
 lookupQualNameEnv qn = asks $ \tenv -> Scope.lookupQualNameEnv id (termScope tenv) qn
@@ -695,28 +705,58 @@ unifies why t e = do
   unify (mkUsage (srclocOf e) why) t . toStruct =<< expType e
   pure e
 
+-- | Check a size expression in a type expression.
 checkExpForSize :: ExpBase Info VName -> TermTypeM Exp
 checkExpForSize e = do
   checker <- asks termCheckExp
   e' <- checker e
+  when (hasBinding e') $
+    typeError (srclocOf e') mempty . withIndexLink "size-expression-bind" $
+      "Size expression with binding is forbidden."
   let t = toStruct $ typeOf e'
   unify (mkUsage (locOf e') "Size expression") t (Scalar (Prim (Signed Int64)))
   updateTypes e'
 
+-- | Check a type expression whose anonymous sizes and existentially
+-- quantified sizes are all flexible size variables, which are returned.
 checkTypeExpNonrigid :: TypeExp Exp VName -> TermTypeM (TypeExp Exp VName, ResType, [VName])
 checkTypeExpNonrigid te = do
-  (te', svars, rettype, _l) <- checkTypeExp checkExpForSize te
-
-  -- No guarantee that the locally bound sizes in rettype are globally
-  -- unique, but we want to turn them into size variables, so let's
-  -- give them some unique names.
-  RetType dims st <- renameRetType rettype
-
-  forM_ (svars ++ dims) $ \v ->
+  (te', RetType dims st, svars) <- checkTypeExpQuantified te
+  forM_ dims $ \v ->
     constrain v $ Size Nothing $ mkUsage (srclocOf te) "anonymous size in type expression"
   pure (te', st, svars ++ dims)
 
+-- | Check a type expression whose anonymous sizes are flexible size variables,
+-- which are returned. The sizes it explicitly quantifies existentially are
+-- given unique names, but left unconstrained.
+checkTypeExpQuantified :: TypeExp Exp VName -> TermTypeM (TypeExp Exp VName, ResRetType, [VName])
+checkTypeExpQuantified te = do
+  (te', svars, anon, rettype, _l) <- checkTypeExp checkExpForSize te
+
+  -- No guarantee that the locally bound sizes in rettype are globally unique,
+  -- but we want to turn them into size variables, so let's give them some
+  -- unique names.
+  rettype' <- renameRetType rettype
+
+  forM_ (svars ++ anon) $ \v ->
+    constrain v $ Size Nothing $ mkUsage (srclocOf te) "anonymous size in type expression"
+  pure (te', rettype', svars ++ anon)
+
 --- Sizes
+
+-- | Does the expression bind names? Such an expression cannot be put in a
+-- type.
+hasBinding :: Exp -> Bool
+hasBinding Lambda {} = True
+hasBinding (AppExp LetPat {} _) = True
+hasBinding (AppExp LetFun {} _) = True
+hasBinding (AppExp Loop {} _) = True
+hasBinding (AppExp LetWith {} _) = True
+hasBinding (AppExp Match {} _) = True
+hasBinding e = isNothing $ astMap m e
+  where
+    m =
+      identityMapper {mapOnExp = \e' -> if hasBinding e' then Nothing else Just e'}
 
 isInt64 :: Exp -> Maybe Int64
 isInt64 (Literal (SignedValue (Int64Value k')) _) = Just $ fromIntegral k'

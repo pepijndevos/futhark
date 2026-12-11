@@ -170,7 +170,9 @@ transformTopLevelScrema attrs funHasParallelism funSizeParams pat aux w arrs for
           (\i pe -> DistResult (ResTag i) (DistType [] (Rank 0) (patElemType pe)) (patElemName pe))
           [0 ..]
           (patElems nested_pat)
-  env <- flattenScrema ops [] (DistEnv mempty) inps res (nested_pat, aux) (w, arrs, form)
+  env <-
+    freshenSOAC res $
+      flattenScrema ops [] (DistEnv mempty) inps res (nested_pat, aux) (w, arrs, form)
   forM_ (zip (patNames pat) res) $ \(pat_v, r) ->
     case resVar (distResTag r) env of
       Regular v ->
@@ -311,17 +313,38 @@ flattenApply funSizeParams lvl segments env inps res (pat, aux) (name, args, ret
         then transformScalarStm lvl segments env inps res $ Let pat aux (Apply name args rettype s)
         else error "Unhandled Apply in non SegThread Seglevel"
 
+-- | When lifting a statement, we transform its certificates to (most likely) be
+-- arrays of certificates. This loses some granularity in the safety checks, but
+-- it is unlikely to matter. In principle we could do slightly better for some
+-- constructs, but I doubt it matters.
+liftCerts ::
+  FlattenOps ->
+  Segments ->
+  DistInputs ->
+  DistEnv ->
+  Certs ->
+  FlattenM Certs
+liftCerts ops segments inps env (Certs vs) =
+  Certs <$> mapM liftCert vs
+  where
+    liftCert v
+      | v `M.member` inputReps inps env =
+          liftVarRegular (flattenSegLevel ops) segments inps env (segmentsShape segments) v
+      | otherwise = pure v
+
 transformDistStm :: FunSizeParams -> FlattenOps -> Segments -> DistEnv -> DistStm -> FlattenM DistEnv
 transformDistStm _ outer_ops segments env (DistStm inps res (ScalarStm stms)) =
   transformScalarStms (flattenSegLevel outer_ops) segments env inps res stms
 transformDistStm funSizeParams outer_ops segments env (DistStm inps res (ParallelStm (Let pat aux e))) = do
-  case e of
+  cs <- liftCerts outer_ops segments inps env $ stmAuxCerts aux
+  certifying cs $ case e of
     BasicOp op -> do
       let ~[res'] = res
           ~[pe] = patElems pat
       flattenBasicOp ops segments env (inps, res', pe, aux, op)
     Op (Screma w arrs form) ->
-      flattenScrema ops segments env inps res (pat, aux) (w, arrs, form)
+      freshenSOAC res $
+        flattenScrema ops segments env inps res (pat, aux) (w, arrs, form)
     Match scrutinees cases defaultCase rt ->
       flattenMatch ops segments env inps res aux scrutinees cases defaultCase rt
     Apply name args rettype s ->
@@ -333,9 +356,11 @@ transformDistStm funSizeParams outer_ops segments env (DistStm inps res (Paralle
     WithAcc inputs lam ->
       flattenWithAcc ops segments env inps res pat aux inputs lam
     Op (Hist w hist_inputs hist_ops bucket_fun) ->
-      flattenHist ops segments env inps res (pat, aux) (w, hist_inputs, hist_ops, bucket_fun)
+      freshenSOAC res $
+        flattenHist ops segments env inps res (pat, aux) (w, hist_inputs, hist_ops, bucket_fun)
     Op (FlatMap w arrs lam) ->
-      flattenFlatMapNested ops segments env inps res aux w arrs lam
+      freshenSOAC res $
+        flattenFlatMapNested ops segments env inps res aux w arrs lam
     Op (Stream {}) -> error "transformDistStm: Stream should have been removed"
     Op (JVP {}) -> error "Unhandled JVP"
     Op (VJP {}) -> error "Unhandled VJP"
@@ -378,6 +403,39 @@ liftUniformFunBody attrs funHasParallelism funSizeParams lvl w inputs env dstms 
   env' <- foldM (flattenDistStm ops segments) env dstms
   concat <$> zipWithM (liftRegResult lvl segments w inputs env') rettype result
 
+-- | Flatten a SOAC, copying those of its results that would otherwise alias
+-- something. This is because a SOAC result is fresh, and so must be the results
+-- of applying flattening to the SOAC, which is not the case if the body is e.g.
+-- a slice or a transpose.
+freshenSOAC :: [DistResult] -> FlattenM DistEnv -> FlattenM DistEnv
+freshenSOAC res m = do
+  (env, stms) <- collectStms m
+  addStms stms
+  let vs = map (repArray . (`resVar` env) . distResTag) res
+      -- Transitive aliases of each result, including names bound in 'stms'.
+      als = bodyAliases $ analyseBody mempty $ Body () stms (varsRes vs)
+      bound = boundByStms stms
+  snd <$> foldM (freshen bound) (mempty, env) (zip3 res vs als)
+  where
+    -- Only the data array of an irregular representation can be consumed.
+    repArray (Regular v) = v
+    repArray (Irregular irreg) = irregularD irreg
+
+    freshen bound (taken, env) (r, v, v_als) = do
+      v_t <- lookupType v
+      let v_all = oneName v <> v_als
+          aliases_outside = v_all `namesSubtract` bound /= mempty
+      case v_t of
+        Array {}
+          | aliases_outside || v_all `namesIntersect` taken -> do
+              v' <- letExp (baseName v <> "_fresh") $ BasicOp $ Replicate mempty $ Var v
+              env' <- insertRepM (distResTag r) (replaceArray v' $ resVar (distResTag r) env) env
+              pure (taken, env')
+        _ -> pure (taken <> v_all, env)
+
+    replaceArray v' (Regular _) = Regular v'
+    replaceArray v' (Irregular irreg) = Irregular irreg {irregularD = v'}
+
 -- | A lifted function must return fresh, non-aliasing arrays (as it
 -- corresponds to 'map f'; see 'liftRetType').  This is not
 -- automatically the case: a result may alias a parameter (when a value
@@ -408,6 +466,9 @@ freshenResult params m = do
     freshen (taken, acc) (res', _) =
       pure (taken, res' : acc)
 
+-- | Which functions are parallel, in the sense of Note [Meaningful
+-- Parallelism]. This includes the recursive functions, not because they are
+-- actually parallel, but because they force flattening.
 analyseFunParallelism :: [FunDef SOACS] -> M.Map Name Bool
 analyseFunParallelism funs =
   M.fromList [(funDefName fun, hasParallelFun mempty (funDefName fun)) | fun <- funs]
@@ -417,9 +478,9 @@ analyseFunParallelism funs =
     hasParallelFun seen fname
       | isBuiltInFunction fname =
           False
-      -- avoid cycles even thought it is impossible now
+      -- A recursive function must be lifted, as kernels cannot recurse.
       | fname `S.member` seen =
-          False
+          True
       | Just fun <- M.lookup fname funsByName =
           any (isParallelStm (hasParallelFun (S.insert fname seen))) $
             bodyStms $
@@ -570,11 +631,6 @@ transformLambda attrs funHasParallelism funSizeParams (Lambda params ret body) =
   pure $ Lambda params ret body'
 
 transformStm :: Attrs -> FunHasParallelism -> FunSizeParams -> Stm SOACS -> FlattenM ()
-transformStm attrs funHasParallelism funSizeParams (Let pat aux (Op soac))
-  | "sequential_outer" `inAttrs` stmAuxAttrs aux = do
-      scope <- askScope
-      stms <- runBuilderT_ (FOT.transformSOAC pat soac) (castScope scope)
-      transformStms attrs funHasParallelism funSizeParams $ fmap (certify (stmAuxCerts aux)) stms
 transformStm _ _ _ stm
   | "sequential" `inAttrs` stmAuxAttrs (stmAux stm) = addStm $ soacsStmToGPU stm
 transformStm _ _ _ (Let pat aux (Op (Hist w arrs ops bucket_fun))) =
@@ -594,7 +650,8 @@ transformStm attrs funHasParallelism funSizeParams (Let pat aux (Op (Screma w ar
   | shouldDissectForm form =
       error "transformStm: complex Screma survived preprocessing"
   | otherwise =
-      transformTopLevelScrema attrs funHasParallelism funSizeParams pat aux w arrs form
+      certifying (stmAuxCerts aux) $
+        transformTopLevelScrema attrs funHasParallelism funSizeParams pat aux w arrs form
 transformStm attrs funHasParallelism funSizeParams (Let pat aux (Op (FlatMap w arrs lam))) =
   certifying (stmAuxCerts aux) $ flattenFlatMap ops pat w arrs lam
   where

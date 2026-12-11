@@ -31,20 +31,37 @@ isCt0 :: SubExp -> Bool
 isCt0 (Constant v) = zeroIsh v
 isCt0 _ = False
 
+-- | Is this a floating-point zero with the given sign?  Only -0 is an
+-- identity for floating-point addition, as -0 + 0 = 0, and only +0 for
+-- subtraction.
+isCtFloatZero :: Bool -> SubExp -> Bool
+isCtFloatZero neg (Constant (FloatValue v)) =
+  case v of
+    Float16Value x -> x == 0 && isNegativeZero x == neg
+    Float32Value x -> x == 0 && isNegativeZero x == neg
+    Float64Value x -> x == 0 && isNegativeZero x == neg
+isCtFloatZero _ _ = False
+
+-- | The result of passing two (syntactically) identical operands to this
+-- comparison operator, if known. Due to NaN, we cannot know this for
+-- floating-point equality.
+selfCmp :: CmpOp -> Maybe Bool
+selfCmp (CmpEq FloatType {}) = Nothing
+selfCmp CmpEq {} = Just True
+selfCmp CmpSlt {} = Just False
+selfCmp CmpUlt {} = Just False
+selfCmp CmpSle {} = Just True
+selfCmp CmpUle {} = Just True
+selfCmp FCmpLt {} = Just False
+selfCmp FCmpLe {} = Nothing
+selfCmp CmpLlt = Just False
+selfCmp CmpLle = Just True
+
 simplifyCmpOp :: SimpleRule rep
 simplifyCmpOp _ _ (CmpOp cmp e1 e2)
-  | e1 == e2 = constRes $
-      BoolValue $
-        case cmp of
-          CmpEq {} -> True
-          CmpSlt {} -> False
-          CmpUlt {} -> False
-          CmpSle {} -> True
-          CmpUle {} -> True
-          FCmpLt {} -> False
-          FCmpLe {} -> True
-          CmpLlt -> False
-          CmpLle -> True
+  | e1 == e2,
+    Just res <- selfCmp cmp =
+      constRes $ BoolValue res
 simplifyCmpOp _ _ (CmpOp cmp (Constant v1) (Constant v2)) =
   constRes . BoolValue =<< doCmpOp cmp v1 v2
 simplifyCmpOp look _ (CmpOp CmpEq {} (Constant (IntValue x)) (Var v))
@@ -82,8 +99,8 @@ simplifyBinOp look _ (BinOp (Add it ovf) e1 e2)
     valueIntegral x == (-1 :: Int) =
       Just (BinOp (Sub it ovf) e1 e3, cs)
 simplifyBinOp _ _ (BinOp FAdd {} e1 e2)
-  | isCt0 e1 = resIsSubExp e2
-  | isCt0 e2 = resIsSubExp e1
+  | isCtFloatZero True e1 = resIsSubExp e2
+  | isCtFloatZero True e2 = resIsSubExp e1
 simplifyBinOp look _ (BinOp sub@(Sub t _) e1 e2)
   | isCt0 e2 = resIsSubExp e1
   | e1 == e2 = Just (SubExp (intConst t 0), mempty)
@@ -111,7 +128,7 @@ simplifyBinOp look _ (BinOp sub@(Sub t _) e1 e2)
     e2_b == e1 =
       Just (BinOp sub (intConst t 0) e2_a, cs)
 simplifyBinOp _ _ (BinOp FSub {} e1 e2)
-  | isCt0 e2 = resIsSubExp e1
+  | isCtFloatZero False e2 = resIsSubExp e1
 simplifyBinOp _ _ (BinOp Mul {} e1 e2)
   | isCt0 e1 = resIsSubExp e1
   | isCt0 e2 = resIsSubExp e2
@@ -135,22 +152,25 @@ simplifyBinOp _ _ (BinOp SCeilDiv {} e1 e2)
   | isCt0 e1 = resIsSubExp e1
   | isCt1 e2 = resIsSubExp e1
   | isCt0 e2 = Nothing
-simplifyBinOp _ _ (BinOp FDiv {} e1 e2)
+simplifyBinOp _ _ (BinOp UDiv {} e1 e2)
   | isCt0 e1 = resIsSubExp e1
   | isCt1 e2 = resIsSubExp e1
   | isCt0 e2 = Nothing
+simplifyBinOp _ _ (BinOp UCeilDiv {} e1 e2)
+  | isCt0 e1 = resIsSubExp e1
+  | isCt1 e2 = resIsSubExp e1
+  | isCt0 e2 = Nothing
+simplifyBinOp _ _ (BinOp FDiv {} e1 e2)
+  | isCt1 e2 = resIsSubExp e1
 simplifyBinOp _ _ (BinOp (SRem t _) e1 e2)
   | isCt1 e2 = constRes $ IntValue $ intValue t (0 :: Int)
   | e1 == e2 = constRes $ IntValue $ intValue t (0 :: Int)
 simplifyBinOp _ _ (BinOp SQuot {} e1 e2)
   | isCt1 e2 = resIsSubExp e1
   | isCt0 e2 = Nothing
-simplifyBinOp _ _ (BinOp (Pow t) e1 e2)
-  | e1 == intConst t 2 =
-      Just (BinOp (Shl t) (intConst t 1) e2, mempty)
 simplifyBinOp _ _ (BinOp (FPow t) e1 e2)
   | isCt0 e2 = resIsSubExp $ floatConst t 1
-  | isCt0 e1 || isCt1 e1 || isCt1 e2 = resIsSubExp e1
+  | isCt1 e1 || isCt1 e2 = resIsSubExp e1
 simplifyBinOp _ _ (BinOp (Shl t) e1 e2)
   | isCt0 e2 = resIsSubExp e1
   | isCt0 e1 = resIsSubExp $ intConst t 0
@@ -338,25 +358,30 @@ simplifyUpdateReshape defOf seType (Update safety dest slice (Var v))
       Just (Update safety dest slice' $ Var v', v_cs)
 simplifyUpdateReshape _ _ _ = Nothing
 
--- | If we are replicating a scratch array (possibly indirectly), just
--- turn it into a scratch by itself.
+-- | If we are replicating or manifesting a scratch array (possibly
+-- indirectly), just turn it into a scratch by itself.
 repScratchToScratch :: SimpleRule rep
 repScratchToScratch defOf seType (Replicate shape (Var src)) = do
   t <- seType $ Var src
-  cs <- isActuallyScratch src
+  cs <- isActuallyScratch defOf src
   pure (Scratch (elemType t) (shapeDims shape <> arrayDims t), cs)
-  where
-    isActuallyScratch v =
-      case defOf v of
-        Just (BasicOp Scratch {}, cs) ->
-          Just cs
-        Just (BasicOp (Rearrange v' _), cs) ->
-          (cs <>) <$> isActuallyScratch v'
-        Just (BasicOp (Reshape v' _), cs) ->
-          (cs <>) <$> isActuallyScratch v'
-        _ -> Nothing
+repScratchToScratch defOf seType (Manifest src _) = do
+  t <- seType $ Var src
+  cs <- isActuallyScratch defOf src
+  pure (Scratch (elemType t) (arrayDims t), cs)
 repScratchToScratch _ _ _ =
   Nothing
+
+isActuallyScratch :: VarLookup rep -> VName -> Maybe Certs
+isActuallyScratch defOf v =
+  case defOf v of
+    Just (BasicOp Scratch {}, cs) ->
+      Just cs
+    Just (BasicOp (Rearrange v' _), cs) ->
+      (cs <>) <$> isActuallyScratch defOf v'
+    Just (BasicOp (Reshape v' _), cs) ->
+      (cs <>) <$> isActuallyScratch defOf v'
+    _ -> Nothing
 
 simpleRules :: [SimpleRule rep]
 simpleRules =

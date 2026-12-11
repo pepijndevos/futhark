@@ -20,7 +20,7 @@ import Futhark.CodeGen.Backends.GenericC qualified as GC
 import Futhark.CodeGen.Backends.GenericC.Options
 import Futhark.CodeGen.Backends.GenericC.Pretty (expText, idText)
 import Futhark.CodeGen.Backends.SimpleRep (primStorageType, toStorage)
-import Futhark.CodeGen.ImpCode.OpenCL
+import Futhark.CodeGen.ImpCode.Kernels
 import Futhark.CodeGen.RTS.C (gpuH, gpuPrototypesH)
 import Futhark.MonadFreshNames
 import Futhark.Util (chunk)
@@ -141,7 +141,7 @@ genLaunchKernel safety kernel_name shared_memory args num_tblocks tblock_size = 
           v'
         )
 
-callKernel :: GC.OpCompiler OpenCL ()
+callKernel :: GC.OpCompiler HostOp ()
 callKernel (GetSize v key) =
   GC.stm [C.cstm|$id:v = $exp:(getParamByKey key).val;|]
 callKernel (CmpSizeLe v key x) = do
@@ -159,6 +159,16 @@ callKernel (GetSizeMax v size_class) = do
   GC.stm [C.cstm|$id:v = $exp:e;|]
 callKernel (LaunchKernel safety kernel_name shared_memory args num_tblocks tblock_size) =
   genLaunchKernel safety kernel_name shared_memory args num_tblocks tblock_size
+callKernel (GetBookkeeping v b) =
+  GC.stm
+    [C.cstm|$id:v = (struct memblock_device) {.references = NULL,
+                                              .mem = $exp:buf,
+                                              .size = $int:(4 * bookkeepingSize b),
+                                              .desc = $string:desc};|]
+  where
+    (buf, desc) = case b of
+      BookkeepingCounters -> ([C.cexp|ctx->bookkeeping_counters|], "bookkeeping_counters")
+      BookkeepingLocks -> ([C.cexp|ctx->bookkeeping_locks|], "bookkeeping_locks")
 
 copygpu2gpu :: GC.DoCopy op s
 copygpu2gpu _ t shape dst (dstoffset, dststride) src (srcoffset, srcstride) = do
@@ -251,10 +261,10 @@ createKernels kernels = forM_ kernels $ \name ->
 
 allocateGPU :: GC.Allocate op ()
 allocateGPU mem size tag "device" =
-  GC.stm
-    [C.cstm|(void)gpu_alloc(ctx, ctx->log,
-                            (size_t)$exp:size, $exp:tag,
-                            &$exp:mem, (size_t*)&$exp:size);|]
+  pure
+    [C.cexp|gpu_alloc(ctx, ctx->log,
+                      (size_t)$exp:size, $exp:tag,
+                      &$exp:mem, (size_t*)&$exp:size)|]
 allocateGPU _ _ _ space =
   error $ "Cannot allocate in '" ++ space ++ "' memory space."
 
@@ -302,7 +312,7 @@ syncArg :: GC.CopyBarrier -> C.Exp
 syncArg GC.CopyBarrier = [C.cexp|true|]
 syncArg GC.CopyNoBarrier = [C.cexp|false|]
 
-copyGPU :: GC.Copy OpenCL ()
+copyGPU :: GC.Copy HostOp ()
 copyGPU _ dstmem dstidx (Space "device") srcmem srcidx (Space "device") nbytes = do
   p <- GC.provenanceExp
   GC.stm
@@ -318,7 +328,7 @@ copyGPU b dstmem dstidx (Space "device") srcmem srcidx DefaultSpace nbytes = do
 copyGPU _ _ _ destspace _ _ srcspace _ =
   error $ "Cannot copy to " ++ show destspace ++ " from " ++ show srcspace
 
-gpuOperations :: GC.Operations OpenCL ()
+gpuOperations :: GC.Operations HostOp ()
 gpuOperations =
   GC.defaultOperations
     { GC.opsCompiler = callKernel,
@@ -354,20 +364,6 @@ gpuOptions =
         optionArgument = RequiredArgument "INT",
         optionDescription = "The default number of thread blocks that are launched.",
         optionAction = [C.cstm|futhark_context_config_set_default_grid_size(cfg, atoi(optarg));|]
-      },
-    Option
-      { optionLongName = "default-group-size",
-        optionShortName = Nothing,
-        optionArgument = RequiredArgument "INT",
-        optionDescription = "Alias for --default-thread-block-size.",
-        optionAction = [C.cstm|futhark_context_config_set_default_group_size(cfg, atoi(optarg));|]
-      },
-    Option
-      { optionLongName = "default-num-groups",
-        optionShortName = Nothing,
-        optionArgument = RequiredArgument "INT",
-        optionDescription = "Alias for --default-num-thread-blocks.",
-        optionAction = [C.cstm|futhark_context_config_set_default_num_groups(cfg, atoi(optarg));|]
       },
     Option
       { optionLongName = "default-tile-size",
@@ -427,7 +423,7 @@ failureMsgFunction failures =
       onPart ErrorVal {} = "%lld"
       onFailure i (FailureMsg emsg@(ErrorMsg parts) backtrace) =
         let msg = concatMap onPart parts ++ "\n" ++ printfEscape backtrace
-            msgargs = [[C.cexp|args[$int:j]|] | j <- [0 .. errorMsgNumArgs emsg - 1]]
+            msgargs = [[C.cexp|(long long int)args[$int:j]|] | j <- [0 .. errorMsgNumArgs emsg - 1]]
          in [C.cstm|case $int:i: {return msgprintf($string:msg, $args:msgargs); break;}|]
       failure_cases =
         zipWith onFailure [(0 :: Int) ..] failures
@@ -449,7 +445,7 @@ generateGPUBoilerplate ::
   [Name] ->
   [PrimType] ->
   [FailureMsg] ->
-  GC.CompilerM OpenCL () ()
+  GC.CompilerM HostOp () ()
 generateGPUBoilerplate gpu_program macros backendH kernels types failures = do
   createKernels kernels
   let gpu_program_fragments =
@@ -460,6 +456,9 @@ generateGPUBoilerplate gpu_program macros backendH kernels types failures = do
       program_fragments = gpu_program_fragments ++ [[C.cinit|NULL|]]
       f64_required
         | FloatType Float64 `elem` types = [C.cexp|1|]
+        | otherwise = [C.cexp|0|]
+      f16_required
+        | FloatType Float16 `elem` types = [C.cexp|1|]
         | otherwise = [C.cexp|0|]
       max_failure_args = foldl max 0 $ map (errorMsgNumArgs . failureError) failures
 
@@ -472,7 +471,10 @@ generateGPUBoilerplate gpu_program macros backendH kernels types failures = do
   mapM_
     GC.earlyDecl
     [C.cunit|static const int max_failure_args = $int:max_failure_args;
+             static const typename int64_t bookkeeping_counters_size = $int:(bookkeepingSize BookkeepingCounters);
+             static const typename int64_t bookkeeping_locks_size = $int:(bookkeepingSize BookkeepingLocks);
              static const int f64_required = $exp:f64_required;
+             static const int f16_required = $exp:f16_required;
              static const char *gpu_program[] = {$inits:program_fragments};
              $esc:(T.unpack gpuPrototypesH)
              $esc:(T.unpack backendH)

@@ -454,51 +454,51 @@ static inline uniform uint64_t umax64(uniform uint64_t x, uniform uint64_t y) {
 }
 
 static inline uniform uint8_t shl8(uniform uint8_t x, uniform uint8_t y) {
-  return (uniform uint8_t)(x << y);
+  return (uniform uint8_t)(x << (y & 7));
 }
 
 static inline uniform uint16_t shl16(uniform uint16_t x, uniform uint16_t y) {
-  return (uniform uint16_t)(x << y);
+  return (uniform uint16_t)(x << (y & 15));
 }
 
 static inline uniform uint32_t shl32(uniform uint32_t x, uniform uint32_t y) {
-  return x << y;
+  return x << (y & 31);
 }
 
 static inline uniform uint64_t shl64(uniform uint64_t x, uniform uint64_t y) {
-  return x << y;
+  return x << (y & 63);
 }
 
 static inline uniform uint8_t lshr8(uniform uint8_t x, uniform uint8_t y) {
-  return x >> y;
+  return x >> (y & 7);
 }
 
 static inline uniform uint16_t lshr16(uniform uint16_t x, uniform uint16_t y) {
-  return x >> y;
+  return x >> (y & 15);
 }
 
 static inline uniform uint32_t lshr32(uniform uint32_t x, uniform uint32_t y) {
-  return x >> y;
+  return x >> (y & 31);
 }
 
 static inline uniform uint64_t lshr64(uniform uint64_t x, uniform uint64_t y) {
-  return x >> y;
+  return x >> (y & 63);
 }
 
 static inline uniform int8_t ashr8(uniform int8_t x, uniform int8_t y) {
-  return x >> y;
+  return x >> (y & 7);
 }
 
 static inline uniform int16_t ashr16(uniform int16_t x, uniform int16_t y) {
-  return x >> y;
+  return x >> (y & 15);
 }
 
 static inline uniform int32_t ashr32(uniform int32_t x, uniform int32_t y) {
-  return x >> y;
+  return x >> (y & 31);
 }
 
 static inline uniform int64_t ashr64(uniform int64_t x, uniform int64_t y) {
-  return x >> y;
+  return x >> (y & 63);
 }
 
 static inline uniform uint8_t and8(uniform uint8_t x, uniform uint8_t y) {
@@ -613,7 +613,7 @@ static inline uniform bool sle64(uniform int64_t x, uniform int64_t y) {
   return x <= y;
 }
 
-static inline uniform uint8_t pow8(uniform uint8_t x, uniform uint8_t y) {
+static inline uniform uint8_t upow8(uniform uint8_t x, uniform uint8_t y) {
   uniform uint8_t res = 1, rem = y;
 
   while (rem != 0) {
@@ -625,7 +625,7 @@ static inline uniform uint8_t pow8(uniform uint8_t x, uniform uint8_t y) {
   return res;
 }
 
-static inline uniform uint16_t pow16(uniform uint16_t x, uniform uint16_t y) {
+static inline uniform uint16_t upow16(uniform uint16_t x, uniform uint16_t y) {
   uniform uint16_t res = 1, rem = y;
 
   while (rem != 0) {
@@ -637,7 +637,7 @@ static inline uniform uint16_t pow16(uniform uint16_t x, uniform uint16_t y) {
   return res;
 }
 
-static inline uniform uint32_t pow32(uniform uint32_t x, uniform uint32_t y) {
+static inline uniform uint32_t upow32(uniform uint32_t x, uniform uint32_t y) {
   uniform uint32_t res = 1, rem = y;
 
   while (rem != 0) {
@@ -649,7 +649,7 @@ static inline uniform uint32_t pow32(uniform uint32_t x, uniform uint32_t y) {
   return res;
 }
 
-static inline uniform uint64_t pow64(uniform uint64_t x, uniform uint64_t y) {
+static inline uniform uint64_t upow64(uniform uint64_t x, uniform uint64_t y) {
   uniform uint64_t res = 1, rem = y;
 
   while (rem != 0) {
@@ -659,6 +659,22 @@ static inline uniform uint64_t pow64(uniform uint64_t x, uniform uint64_t y) {
     x *= x;
   }
   return res;
+}
+
+static inline uniform int8_t spow8(uniform int8_t x, uniform int8_t y) {
+  return (uniform int8_t)upow8((uniform uint8_t)x, (uniform uint8_t)y);
+}
+
+static inline uniform int16_t spow16(uniform int16_t x, uniform int16_t y) {
+  return (uniform int16_t)upow16((uniform uint16_t)x, (uniform uint16_t)y);
+}
+
+static inline uniform int32_t spow32(uniform int32_t x, uniform int32_t y) {
+  return (uniform int32_t)upow32((uniform uint32_t)x, (uniform uint32_t)y);
+}
+
+static inline uniform int64_t spow64(uniform int64_t x, uniform int64_t y) {
+  return (uniform int64_t)upow64((uniform uint64_t)x, (uniform uint64_t)y);
 }
 
 static inline uniform bool itob_i8_bool(uniform int8_t x) {
@@ -695,19 +711,19 @@ static inline uniform int64_t btoi_bool_i64(uniform bool x) {
 
 
 static uniform int8_t abs8(uniform int8_t x) {
-  return (uniform int8_t)abs(x);
+  return x < 0 ? (uniform int8_t)sub8(0, x) : x;
 }
 
 static uniform int16_t abs16(uniform int16_t x) {
-  return (uniform int16_t)abs(x);
+  return x < 0 ? (uniform int16_t)sub16(0, x) : x;
 }
 
 static uniform int32_t abs32(uniform int32_t x) {
-  return abs(x);
+  return x < 0 ? (uniform int32_t)sub32(0, x) : x;
 }
 
 static uniform int64_t abs64(uniform int64_t x) {
-  return abs(x);
+  return x < 0 ? (uniform int64_t)sub64(0, x) : x;
 }
 
 static uniform int32_t futrts_popc8(uniform uint8_t x) {
@@ -889,16 +905,18 @@ static inline uniform float fabs32(uniform float x) {
   return abs(x);
 }
 
+// See fmax32 in scalar.h.
 static inline uniform float fmax32(uniform float x, uniform float y) {
-  return isnan(x) ? y : isnan(y) ? x : max(x, y);
+  return isnan(x) ? y : isnan(y) ? x : x == y ? floatbits(intbits(x) & intbits(y)) : max(x, y);
 }
 
 static inline uniform float fmin32(uniform float x, uniform float y) {
-  return isnan(x) ? y : isnan(y) ? x : min(x, y);
+  return isnan(x) ? y : isnan(y) ? x : x == y ? floatbits(intbits(x) | intbits(y)) : min(x, y);
 }
 
+// See fpow32 in scalar.h.
 static inline uniform float fpow32(uniform float x, uniform float y) {
-  return pow(x, y);
+  return (uniform float)pow((uniform double)x, (uniform double)y);
 }
 
 static inline uniform bool futrts_isnan32(uniform float x) {
@@ -1121,8 +1139,13 @@ static inline uniform float futrts_erfc32(uniform float x) {
   return erfcf(x);
 }
 
+static inline uniform float frem32(uniform float x, uniform float y) {
+  return futrts_isinf32(y) && futrts_isfinite32(x) ? x : x - y * trunc(x/y);
+}
+
 static inline uniform float fmod32(uniform float x, uniform float y) {
-  return x - y * trunc(x/y);
+  uniform float r = frem32(x, y);
+  return r == 0 ? floatbits(intbits(y) & 0x80000000) : ((r < 0) != (y < 0) ? r + y : r);
 }
 
 static inline uniform float futrts_round32(uniform float x) {
@@ -1131,6 +1154,10 @@ static inline uniform float futrts_round32(uniform float x) {
 
 static inline uniform float futrts_floor32(uniform float x) {
   return floor(x);
+}
+
+static inline uniform float futrts_trunc32(uniform float x) {
+  return trunc(x);
 }
 
 static inline uniform float futrts_ceil32(uniform float x) {
@@ -1230,12 +1257,13 @@ static inline uniform double fabs64(uniform double x) {
   return abs(x);
 }
 
+// See fmax32 in scalar.h.
 static inline uniform double fmax64(uniform double x, uniform double y) {
-  return isnan(x) ? y : isnan(y) ? x : max(x, y);
+  return isnan(x) ? y : isnan(y) ? x : x == y ? doublebits(intbits(x) & intbits(y)) : max(x, y);
 }
 
 static inline uniform double fmin64(uniform double x, uniform double y) {
-  return isnan(x) ? y : isnan(y) ? x : min(x, y);
+  return isnan(x) ? y : isnan(y) ? x : x == y ? doublebits(intbits(x) | intbits(y)) : min(x, y);
 }
 
 static inline uniform double fpow64(uniform double x, uniform double y) {
@@ -1371,6 +1399,10 @@ static inline uniform double futrts_floor64(uniform double x) {
   return floor(x);
 }
 
+static inline uniform double futrts_trunc64(uniform double x) {
+  return trunc(x);
+}
+
 static inline uniform bool futrts_isnan64(uniform double x) {
   return isnan(x);
 }
@@ -1456,15 +1488,20 @@ static inline uniform float btof_bool_f32(uniform bool x) {
 }
 
 static inline uniform int64_t futrts_to_bits64(uniform double x) {
-  return *((uniform int64_t* uniform)&x);
+  return intbits(x);
 }
 
 static inline uniform double futrts_from_bits64(uniform int64_t x) {
-  return *((uniform double* uniform)&x);
+  return doublebits(x);
+}
+
+static inline uniform double frem64(uniform double x, uniform double y) {
+  return futrts_isinf64(y) && futrts_isfinite64(x) ? x : x - y * trunc(x/y);
 }
 
 static inline uniform double fmod64(uniform double x, uniform double y) {
-  return x - y * trunc(x/y);
+  uniform double r = frem64(x, y);
+  return r == 0 ? doublebits(intbits(y) & (((uniform unsigned int64)1) << 63)) : ((r < 0) != (y < 0) ? r + y : r);
 }
 
 static inline uniform double fsignum64(uniform double x) {
@@ -1499,8 +1536,18 @@ static inline uniform double fpconv_f16_f64(uniform f16 x) {
   return (uniform double) x;
 }
 
+// See fpconv_f64_f32_odd in scalar_f16.h.
+static inline uniform float fpconv_f64_f32_odd(uniform double x) {
+  uniform float y = (uniform float) x;
+  if ((uniform double) y == x || x != x) {
+    return y;
+  }
+  uniform bool away = x > 0 ? (uniform double) y > x : (uniform double) y < x;
+  return bitstofp_i32_f32((fptobits_f32_i32(y) - (away ? 1 : 0)) | 1);
+}
+
 static inline uniform f16 fpconv_f64_f16(uniform double x) {
-  return (uniform f16) ((uniform float)x);
+  return (uniform f16) fpconv_f64_f32_odd(x);
 }
 
 #endif
@@ -1631,11 +1678,11 @@ static inline uniform bool futrts_isnan16(uniform f16 x) {
 }
 
 static inline uniform f16 fmax16(uniform f16 x, uniform f16 y) {
-  return futrts_isnan16(x) ? y : futrts_isnan16(y) ? x : max(x, y);
+  return (uniform f16)fmax32((uniform float)x, (uniform float)y);
 }
 
 static inline uniform f16 fmin16(uniform f16 x, uniform f16 y) {
-  return min(x, y);
+  return (uniform f16)fmin32((uniform float)x, (uniform float)y);
 }
 
 static inline uniform f16 fpow16(uniform f16 x, uniform f16 y) {
@@ -1765,7 +1812,7 @@ static inline uniform f16 futrts_erfc32(uniform f16 x) {
 }
 
 static inline uniform f16 fmod16(uniform f16 x, uniform f16 y) {
-  return x - y * (uniform f16)trunc((uniform float) (x/y));
+  return (uniform f16)fmod32((uniform float)x, (uniform float)y);
 }
 
 static inline uniform f16 futrts_round16(uniform f16 x) {
@@ -1774,6 +1821,10 @@ static inline uniform f16 futrts_round16(uniform f16 x) {
 
 static inline uniform f16 futrts_floor16(uniform f16 x) {
   return (uniform f16)floor((uniform float)x);
+}
+
+static inline uniform f16 futrts_trunc16(uniform f16 x) {
+  return (uniform f16)trunc((uniform float)x);
 }
 
 static inline uniform f16 futrts_ceil16(uniform f16 x) {
@@ -1793,11 +1844,11 @@ static inline uniform f16 futrts_fma16(uniform f16 a, uniform f16 b, uniform f16
 }
 
 static inline uniform int16_t fptobits_f16_i16(uniform f16 x) {
-  return *((uniform int16_t *)&x);
+  return intbits(x);
 }
 
 static inline uniform f16 bitstofp_i16_f16(uniform int16_t x) {
-  return *((uniform f16 *)&x);
+  return float16bits(x);
 }
 
 static inline uniform float fpconv_f16_f16(uniform f16 x) {

@@ -65,7 +65,10 @@ compilePrimExp f (UnOpExp USignum {} x) = do
 compilePrimExp f (UnOpExp (Neg Bool) x) = do
   x' <- compilePrimExp f x
   pure [C.cexp|!$exp:x'|]
-compilePrimExp f (UnOpExp Neg {} x) = do
+compilePrimExp f (UnOpExp (Neg (IntType t)) x) = do
+  x' <- compilePrimExp f x
+  pure [C.cexp|($ty:(intTypeToCType t))$id:(prettyString (Sub t OverflowWrap))(0, $exp:x')|]
+compilePrimExp f (UnOpExp (Neg (FloatType _)) x) = do
   x' <- compilePrimExp f x
   pure [C.cexp|-$exp:x'|]
 compilePrimExp f (UnOpExp op x) = do
@@ -283,6 +286,25 @@ compileCode (Assert e msg (loc, locs)) = do
   stm [C.cstm|if (!$exp:e') { $items:err }|]
   where
     stacktrace = T.unpack $ prettyStacktrace 0 $ map locText $ loc : locs
+compileCode (OnFailure body handler) = do
+  -- Failures in the body jump to its own error label, after which the handler
+  -- runs and the failure continues to the enclosing error label.
+  (body', error_label) <- withoutPendingFailures $ do
+    body' <- collect $ compileCode body
+    (body',) <$> errorLabel
+  if null error_label
+    then items [C.citems|{ $items:body' }|]
+    else do
+      handler' <- collect $ compileCode handler
+      failure <- failureJump
+      no_failure <- newVName "no_failure"
+      items
+        [C.citems|{ $items:body' }
+                  goto $id:no_failure;
+                  $items:error_label
+                  { $items:handler' }
+                  $stm:failure
+                  $id:no_failure: ;|]
 compileCode (Allocate _ _ ScalarSpace {}) =
   -- Handled by the declaration of the memory block, which is
   -- translated to an actual array.
@@ -291,19 +313,20 @@ compileCode (Allocate name (Count (TPrimExp e)) space) = do
   size <- compileExp e
   cached <- cacheMem name
   case cached of
-    Just cur_size ->
+    Just cur_size -> do
+      failure <- failureJump
       stm
         [C.cstm|if ($exp:cur_size < $exp:size) {
                  err = lexical_realloc(ctx, &$exp:name, &$exp:cur_size, $exp:size);
                  if (err != FUTHARK_SUCCESS) {
-                   goto cleanup;
+                   $stm:failure
                  }
                 }|]
     _ ->
-      allocMem name size space [C.cstm|{err = 1; goto cleanup;}|]
+      allocMem name size space memoryFailure
 compileCode (Free name space) = do
   cached <- isJust <$> cacheMem name
-  unless cached $ unRefMem name space
+  unless cached $ unRefMem name space memoryFailure
 compileCode (For i bound body) = do
   let i' = C.toIdent i
       t = primTypeToCType $ primExpType bound
@@ -363,7 +386,7 @@ compileCode (DeclareScalar name vol t) = do
   decl [C.cdecl|$tyquals:(volQuals vol) $ty:ct $id:name;|]
 compileCode (DeclareArray name t vs) = do
   name_realtype <- newVName $ baseName name <> "_realtype"
-  let ct = primTypeToCType t
+  let ct = primStorageType t
   case vs of
     ArrayValues vs' -> do
       -- To handle very large literal arrays (which are inefficient
@@ -376,7 +399,7 @@ compileCode (DeclareArray name t vs) = do
               <> "["
               <> prettyText (length vs')
               <> "] = { "
-              <> T.intercalate "," (map (expText . flip C.toExp mempty) vs')
+              <> T.intercalate "," (map (expText . flip C.toExp mempty . storageValue) vs')
               <> "};"
       earlyDecl [C.cedecl|$esc:(T.unpack array_decl)|]
     ArrayZeros n ->
@@ -388,6 +411,11 @@ compileCode (DeclareArray name t vs) = do
                                  (unsigned char*)$id:name_realtype,
                                  0,
                                  $string:(prettyString name)};|]
+  where
+    -- A static initialiser cannot call 'toStorage', so convert here.
+    storageValue v@(FloatValue Float16Value {}) =
+      fromMaybe v $ doConvOp (FPToBits Float16) v
+    storageValue v = v
 -- For assignments of the form 'x = x OP e', we generate C assignment
 -- operators to make the resulting code slightly nicer.  This has no
 -- effect on performance.

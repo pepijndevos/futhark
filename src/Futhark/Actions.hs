@@ -14,17 +14,20 @@ module Futhark.Actions
     impCodeGenAction,
     kernelImpCodeGenAction,
     multicoreImpCodeGenAction,
+    webgpuImpCodeGenAction,
     metricsAction,
     compileCAction,
     compileCtoWASMAction,
     compileOpenCLAction,
     compileCUDAAction,
     compileHIPAction,
+    compileMetalAction,
     compileMulticoreAction,
     compileMulticoreToISPCAction,
     compileMulticoreToWASMAction,
     compilePythonAction,
     compilePyOpenCLAction,
+    compileWebGPUAction,
     runSOACSAction,
     runGPUAction,
   )
@@ -33,12 +36,14 @@ where
 import Control.Monad
 import Control.Monad.IO.Class
 import Control.Monad.State (get)
+import Data.Aeson qualified as JSON
 import Data.Bifunctor
 import Data.ByteString.Lazy.Char8 qualified as BS
 import Data.List (intercalate)
 import Data.Map qualified as M
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as T
 import Data.Text.IO qualified as T
 import Futhark.Analysis.AccessPattern
 import Futhark.Analysis.Alias
@@ -49,7 +54,11 @@ import Futhark.Analysis.MemAlias qualified as MemAlias
 import Futhark.Analysis.Metrics
 import Futhark.CodeGen.Backends.CCUDA qualified as CCUDA
 import Futhark.CodeGen.Backends.COpenCL qualified as COpenCL
+import Futhark.CodeGen.Backends.CWebGPU qualified as CWebGPU
+import Futhark.CodeGen.Backends.GenericC qualified as GC
+import Futhark.CodeGen.Backends.GenericWASM qualified as GenericWASM
 import Futhark.CodeGen.Backends.HIP qualified as HIP
+import Futhark.CodeGen.Backends.Metal qualified as Metal
 import Futhark.CodeGen.Backends.MulticoreC qualified as MulticoreC
 import Futhark.CodeGen.Backends.MulticoreISPC qualified as MulticoreISPC
 import Futhark.CodeGen.Backends.MulticoreWASM qualified as MulticoreWASM
@@ -60,6 +69,7 @@ import Futhark.CodeGen.Backends.SequentialWASM qualified as SequentialWASM
 import Futhark.CodeGen.ImpGen.GPU qualified as ImpGenGPU
 import Futhark.CodeGen.ImpGen.Multicore qualified as ImpGenMulticore
 import Futhark.CodeGen.ImpGen.Sequential qualified as ImpGenSequential
+import Futhark.CodeGen.ImpGen.WebGPU qualified as ImpGenWebGPU
 import Futhark.Compiler.CLI
 import Futhark.Data qualified as V
 import Futhark.Data.Reader (readValues)
@@ -205,6 +215,15 @@ multicoreImpCodeGenAction =
     { actionName = "Compile to imperative multicore",
       actionDescription = "Translate program into imperative multicore IL and write it on standard output.",
       actionProcedure = liftIO . putStrLn . prettyString . snd <=< ImpGenMulticore.compileProg
+    }
+
+-- | Convert the program to WebGPU ImpCode and print it to stdout.
+webgpuImpCodeGenAction :: Action GPUMem
+webgpuImpCodeGenAction =
+  Action
+    { actionName = "Compile imperative WebGPU",
+      actionDescription = "Translate program into imperative IL with WebGPU and write it on standard output.",
+      actionProcedure = liftIO . putStrLn . prettyString . snd <=< ImpGenWebGPU.compileProg
     }
 
 -- Lines that we prepend (in comments) to generated code.
@@ -429,6 +448,44 @@ compileHIPAction fcfg mode outpath =
           liftIO $ T.writeFile cpath $ cPrependHeader $ HIP.asServer cprog
           runCC cpath outpath ["-O", "-std=c99"] ("-lm" : extra_options)
 
+-- | The @futhark metal@ action.
+compileMetalAction :: FutharkConfig -> CompilerMode -> FilePath -> Action GPUMem
+compileMetalAction fcfg mode outpath =
+  Action
+    { actionName = "Compile to Metal",
+      actionDescription = "Compile to Metal",
+      actionProcedure = helper
+    }
+  where
+    helper prog = do
+      cprog <- handleWarnings fcfg $ Metal.compileProg versionString prog
+      let cpath = outpath `addExtension` "c"
+          hpath = outpath `addExtension` "h"
+          jsonpath = outpath `addExtension` "json"
+          -- The runtime system is written in Objective-C without
+          -- ARC.  These options are not part of CFLAGS, as they are
+          -- always necessary.
+          extra_options =
+            [ "-ObjC",
+              "-fno-objc-arc",
+              "-framework",
+              "Metal",
+              "-framework",
+              "Foundation"
+            ]
+      case mode of
+        ToLibrary -> do
+          let (header, impl, manifest) = Metal.asLibrary cprog
+          liftIO $ T.writeFile hpath $ cPrependHeader header
+          liftIO $ T.writeFile cpath $ cPrependHeader impl
+          liftIO $ T.writeFile jsonpath manifest
+        ToExecutable -> do
+          liftIO $ T.writeFile cpath $ cPrependHeader $ Metal.asExecutable cprog
+          runCC cpath outpath ["-O", "-std=c99"] ("-lm" : extra_options)
+        ToServer -> do
+          liftIO $ T.writeFile cpath $ cPrependHeader $ Metal.asServer cprog
+          runCC cpath outpath ["-O", "-std=c99"] ("-lm" : extra_options)
+
 -- | The @futhark multicore@ action.
 compileMulticoreAction :: FutharkConfig -> CompilerMode -> FilePath -> Action MCMem
 compileMulticoreAction fcfg mode outpath =
@@ -529,33 +586,51 @@ compilePyOpenCLAction fcfg mode outpath =
       actionProcedure = pythonCommon PyOpenCL.compileProg fcfg mode outpath
     }
 
+-- | The typed views of the WASM heap, which the generated JavaScript
+-- uses to move array data in and out of the module.
+heapExports :: [String]
+heapExports =
+  [ "'HEAP8'",
+    "'HEAP16'",
+    "'HEAP32'",
+    "'HEAP64'",
+    "'HEAPU8'",
+    "'HEAPU16'",
+    "'HEAPU32'",
+    "'HEAPU64'",
+    "'HEAPF32'",
+    "'HEAPF64'"
+  ]
+
 cmdEMCFLAGS :: [String] -> [String]
 cmdEMCFLAGS def = maybe def words $ lookup "EMCFLAGS" unixEnvironment
 
-runEMCC :: String -> String -> FilePath -> [String] -> [String] -> [String] -> Bool -> FutharkM ()
-runEMCC cpath outpath classpath cflags_def ldflags expfuns lib = do
+-- | Options passed to @emcc@ by all WASM-based backends.
+wasmFlags :: FilePath -> [String] -> [String] -> [String]
+wasmFlags classpath runtime_methods expfuns =
+  [ "--extern-post-js",
+    classpath,
+    -- Called by the generated JavaScript.
+    "-sEXPORT_NAME=loadWASM",
+    "-sWASM_BIGINT",
+    -- Up to 2GiB; more would need unsigned pointers in JavaScript.
+    "-sALLOW_MEMORY_GROWTH",
+    "-sEXPORTED_RUNTIME_METHODS=["
+      ++ intercalate "," ("'ccall'" : heapExports ++ runtime_methods)
+      ++ "]",
+    "-sEXPORTED_FUNCTIONS=[" ++ intercalate "," ("'_malloc'" : "'_free'" : expfuns) ++ "]"
+  ]
+
+runEMCC :: String -> String -> [String] -> [String] -> [String] -> FutharkM ()
+runEMCC cpath outpath cflags_def ldflags extra_flags = do
   ret <-
     liftIO $
       runProgramWithExitCode
         "emcc"
         ( [cpath, "-o", outpath]
-            ++ ["-lnodefs.js"]
-            ++ ["-s", "--extern-post-js", classpath]
-            ++ ( if lib
-                   then ["-s", "EXPORT_NAME=loadWASM"]
-                   else []
-               )
-            ++ ["-s", "WASM_BIGINT"]
-            ++ [ "-s",
-                 "EXPORTED_RUNTIME_METHODS=['HEAP8','HEAP16','HEAP32','HEAP64','HEAPU8','HEAPU16','HEAPU32','HEAPF32','HEAPF64']"
-               ]
+            ++ extra_flags
             ++ cmdCFLAGS cflags_def
             ++ cmdEMCFLAGS [""]
-            ++ [ "-s",
-                 "EXPORTED_FUNCTIONS=["
-                   ++ intercalate "," ("'_malloc'" : "'_free'" : expfuns)
-                   ++ "]"
-               ]
             -- The default LDFLAGS are always added.
             ++ ldflags
         )
@@ -572,73 +647,111 @@ runEMCC cpath outpath classpath cflags_def ldflags expfuns lib = do
     Right (ExitSuccess, _, _) ->
       pure ()
 
+-- | How a WASM-based backend is compiled with emcc.
+data WASMBackend = WASMBackend
+  { wasmCFlags :: [String],
+    wasmLDFlags :: [String],
+    -- | Additional options for emcc.
+    wasmEMCFlags :: [String],
+    -- | Additional Emscripten runtime methods to export.
+    wasmRuntimeMethods :: [String],
+    -- | JavaScript that runs a server.
+    wasmServer :: T.Text
+  }
+
+-- | Compile to the ES module @outpath.mjs@ with emcc.  Unless compiling a
+-- library, @outpath@ is an executable that runs it as a server.
+compileWASM ::
+  WASMBackend ->
+  CompilerMode ->
+  FilePath ->
+  (GC.CParts, T.Text, [String]) ->
+  FutharkM ()
+compileWASM backend mode outpath (cprog, jsprog, exps) = do
+  let (_, impl, _) = GC.asLibrary cprog
+  liftIO $ T.writeFile cpath $ cPrependHeader impl
+  liftIO $ T.writeFile classpath $ jsprog <> extra
+  runEMCC cpath mjspath (wasmCFlags backend) (wasmLDFlags backend) $
+    wasmFlags classpath (wasmRuntimeMethods backend) exps ++ wasmEMCFlags backend
+  when (mode /= ToLibrary) . liftIO $ do
+    T.writeFile outpath $ wasmLauncher $ takeFileName mjspath
+    perms <- getPermissions outpath
+    setPermissions outpath $ setOwnerExecutable True perms
+  where
+    extra = case mode of
+      ToLibrary -> GenericWASM.libraryExports
+      _ -> wasmServer backend
+    cpath = outpath `addExtension` "c"
+    mjspath = outpath `addExtension` "mjs"
+    classpath = outpath `addExtension` "class.js"
+
+-- | A Node.js script that runs the given ES module.  Unlike the module
+-- itself, it works whatever module type @package.json@ specifies.
+wasmLauncher :: FilePath -> T.Text
+wasmLauncher mjsname =
+  T.unlines
+    [ "#!/usr/bin/env node",
+      "import(\"./\" + encodeURIComponent(" <> jsString <> "));"
+    ]
+  where
+    jsString = T.decodeUtf8 $ BS.toStrict $ JSON.encode mjsname
+
 -- | The @futhark wasm@ action.
 compileCtoWASMAction :: FutharkConfig -> CompilerMode -> FilePath -> Action SeqMem
 compileCtoWASMAction fcfg mode outpath =
   Action
-    { actionName = "Compile to sequential C",
-      actionDescription = "Compile to sequential C",
-      actionProcedure = helper
+    { actionName = "Compile to WebAssembly",
+      actionDescription = "Compile to sequential WebAssembly",
+      actionProcedure =
+        compileWASM (cpuWASM ["-lm"]) mode outpath
+          <=< handleWarnings fcfg . SequentialWASM.compileProg versionString
     }
-  where
-    helper prog = do
-      (cprog, jsprog, exps) <-
-        handleWarnings fcfg $ SequentialWASM.compileProg versionString prog
-      case mode of
-        ToLibrary -> do
-          writeLibs cprog jsprog
-          liftIO $ T.appendFile classpath SequentialWASM.libraryExports
-          runEMCC cpath mjspath classpath ["-O3", "-msimd128"] ["-lm"] exps True
-        _ -> do
-          -- Non-server executables are not supported.
-          writeLibs cprog jsprog
-          liftIO $ T.appendFile classpath $ SequentialWASM.runServer $ SequentialWASM.cManifest cprog
-          runEMCC cpath outpath classpath ["-O3", "-msimd128"] ["-lm"] exps False
-    writeLibs cprog jsprog = do
-      let (h, imp, _) = SequentialC.asLibrary cprog
-      liftIO $ T.writeFile hpath h
-      liftIO $ T.writeFile cpath imp
-      liftIO $ T.writeFile classpath jsprog
-
-    cpath = outpath `addExtension` "c"
-    hpath = outpath `addExtension` "h"
-    mjspath = outpath `addExtension` "mjs"
-    classpath = outpath `addExtension` ".class.js"
 
 -- | The @futhark wasm-multicore@ action.
 compileMulticoreToWASMAction :: FutharkConfig -> CompilerMode -> FilePath -> Action MCMem
 compileMulticoreToWASMAction fcfg mode outpath =
   Action
-    { actionName = "Compile to sequential C",
-      actionDescription = "Compile to sequential C",
-      actionProcedure = helper
+    { actionName = "Compile to WebAssembly",
+      actionDescription = "Compile to multicore WebAssembly",
+      actionProcedure =
+        compileWASM (cpuWASM ["-lm", "-pthread"]) mode outpath
+          <=< handleWarnings fcfg . MulticoreWASM.compileProg versionString
+    }
+
+cpuWASM :: [String] -> WASMBackend
+cpuWASM ldflags =
+  WASMBackend
+    { wasmCFlags = ["-O3", "-msimd128"],
+      wasmLDFlags = ldflags,
+      wasmEMCFlags = [],
+      wasmRuntimeMethods = [],
+      wasmServer = GenericWASM.runServer
+    }
+
+-- | The @futhark webgpu@ action.
+compileWebGPUAction :: FutharkConfig -> CompilerMode -> FilePath -> Action GPUMem
+compileWebGPUAction fcfg mode outpath =
+  Action
+    { actionName = "Compile to WebGPU",
+      actionDescription = "Compile to WebAssembly with WebGPU",
+      actionProcedure =
+        compileWASM webgpu mode outpath
+          <=< handleWarnings fcfg . CWebGPU.compileProg versionString
     }
   where
-    helper prog = do
-      (cprog, jsprog, exps) <-
-        handleWarnings fcfg $ MulticoreWASM.compileProg versionString prog
-
-      case mode of
-        ToLibrary -> do
-          writeLibs cprog jsprog
-          liftIO $ T.appendFile classpath MulticoreWASM.libraryExports
-          runEMCC cpath mjspath classpath ["-O3", "-msimd128"] ["-lm", "-pthread"] exps True
-        _ -> do
-          -- Non-server executables are not supported.
-          writeLibs cprog jsprog
-          liftIO $ T.appendFile classpath $ MulticoreWASM.runServer $ MulticoreWASM.cManifest cprog
-          runEMCC cpath outpath classpath ["-O3", "-msimd128"] ["-lm", "-pthread"] exps False
-
-    writeLibs cprog jsprog = do
-      let (h, imp, _) = MulticoreC.asLibrary cprog
-      liftIO $ T.writeFile hpath h
-      liftIO $ T.writeFile cpath imp
-      liftIO $ T.writeFile classpath jsprog
-
-    cpath = outpath `addExtension` "c"
-    hpath = outpath `addExtension` "h"
-    mjspath = outpath `addExtension` "mjs"
-    classpath = outpath `addExtension` ".class.js"
+    webgpu =
+      WASMBackend
+        { wasmCFlags = ["-O3", "-std=c99"],
+          wasmLDFlags = ["-lm"],
+          wasmEMCFlags =
+            [ "--use-port=emdawnwebgpu",
+              -- The emdawnwebgpu port is written in C++.
+              "-sDEFAULT_TO_CXX",
+              "-sASYNCIFY"
+            ],
+          wasmRuntimeMethods = ["'Asyncify'"],
+          wasmServer = CWebGPU.runServer
+        }
 
 runWith ::
   Name ->

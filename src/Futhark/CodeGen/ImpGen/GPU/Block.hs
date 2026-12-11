@@ -29,7 +29,7 @@ import Futhark.IR.GPUMem
 import Futhark.IR.Mem.LMAD qualified as LMAD
 import Futhark.Transform.Rename
 import Futhark.Util (chunks, mapAccumLM, takeLast)
-import Futhark.Util.IntegralExp (ceilDiv, rem)
+import Futhark.Util.IntegralExp (ceilDiv, quot, rem)
 import Prelude hiding (quot, rem)
 
 -- | @flattenArray k flat arr@ flattens the outer @k@ dimensions of
@@ -103,6 +103,8 @@ blockChunkLoop ::
   (Imp.TExp Int32 -> TV Int64 -> InKernelGen ()) ->
   InKernelGen ()
 blockChunkLoop w m = do
+  -- The loop body contains error syncs, and failures must not jump into it.
+  sOp $ Imp.ErrorSync Imp.FenceLocal mempty
   constants <- kernelConstants <$> askEnv
   let max_chunk_size = sExt32 $ kernelBlockSize constants
   num_chunks <- dPrimVE "num_chunks" $ w `ceilDiv` max_chunk_size
@@ -115,6 +117,35 @@ blockChunkLoop w m = do
       dPrimV "chunk_size" $ sExt64 $ chunk_end - chunk_start
     m chunk_start chunk_size
 
+-- | Whether two indices into a flattened in-block space, segmented along its
+-- innermost dimension of the given size, are in different segments. We know
+-- these must fit in 32-bit integers, which means we can use much cheaper 32-bit
+-- divisions.
+crossesSegment :: Imp.TExp Int64 -> Imp.TExp Int32 -> Imp.TExp Int32 -> Imp.TExp Bool
+crossesSegment segment_size from to =
+  (to - from) .>. (to `rem` sExt32 segment_size)
+
+-- | Given a chunk offset, adjust a segment predicate ('crossesSegment') defined
+-- in terms of whole-array indexes to instead be defined in terms of chunk-local
+-- indexes. Also returns whether the chunk begins a new segment. This is used to
+-- process segmented reductions and scans that are chunked.
+chunkSegFlags ::
+  Maybe (Imp.TExp Int32 -> Imp.TExp Int32 -> Imp.TExp Bool) ->
+  Imp.TExp Int32 ->
+  ( Imp.TExp Bool,
+    Maybe (Imp.TExp Int32 -> Imp.TExp Int32 -> Imp.TExp Bool)
+  )
+chunkSegFlags seg_flag chunk_start =
+  ( maybe false (\flag_true -> flag_true (chunk_start - 1) chunk_start) seg_flag,
+    fmap shifted seg_flag
+  )
+  where
+    shifted flag_true from to =
+      flag_true (chunk_start + from) (chunk_start + to)
+
+-- | Scan the @w@ first elements of the given arrays in-place. The scan is done
+-- one block-sized chunk at a time, but @seg_flag@ is passed indexes relative to
+-- the whole array.
 virtualisedBlockScan ::
   Maybe (Imp.TExp Int32 -> Imp.TExp Int32 -> Imp.TExp Bool) ->
   Imp.TExp Int32 ->
@@ -123,14 +154,9 @@ virtualisedBlockScan ::
   InKernelGen ()
 virtualisedBlockScan seg_flag w lam arrs = do
   blockChunkLoop w $ \chunk_start chunk_size -> do
-    constants <- kernelConstants <$> askEnv
-    let ltid = kernelLocalThreadId constants
-        crosses_segment =
-          case seg_flag of
-            Nothing -> false
-            Just flag_true ->
-              flag_true (sExt32 (chunk_start - 1)) (sExt32 chunk_start)
-    sComment "possibly incorporate carry" $
+    ltid <- kernelLocalThreadId . kernelConstants <$> askEnv
+    let (crosses_segment, shifted) = chunkSegFlags seg_flag chunk_start
+    sComment "possibly incorporate carry" . localOps threadOperations $
       sWhen (chunk_start .>. 0 .&&. ltid .==. 0 .&&. bNot crosses_segment) $ do
         carry_idx <- dPrimVE "carry_idx" $ sExt64 chunk_start - 1
         applyRenamedLambda
@@ -142,9 +168,20 @@ virtualisedBlockScan seg_flag w lam arrs = do
 
     arrs_chunks <- mapM (sliceArray (sExt64 chunk_start) chunk_size) arrs
 
-    sOp $ Imp.ErrorSync Imp.FenceLocal
+    sOp $ Imp.ErrorSync Imp.FenceLocal mempty
 
-    blockScan seg_flag (sExt64 w) (tvExp chunk_size) lam arrs_chunks
+    -- The chunks past this one are still live, so the second copy that
+    -- 'blockScan' keeps of an array-typed element must go beyond the whole
+    -- space, not merely beyond the chunk.
+    blockScan shifted (sExt64 w) (tvExp chunk_size) lam arrs_chunks
+
+-- | Semantically, a block-level statement finishes before the next one. This
+-- means that any statement that writes memory must be enclosed in barriers, as
+-- sibling statements may reuse the same memory. Our current approach to this is
+-- a bit naive and may result in duplicate barriers. If this ever turns out to
+-- be a performance problem, we'll do something more sophisticated.
+beforeBlockWrite :: InKernelGen ()
+beforeBlockWrite = sOp $ Imp.Barrier Imp.FenceLocal
 
 copyInBlock :: CopyCompiler GPUMem KernelEnv Imp.KernelOp
 copyInBlock pt destloc srcloc = do
@@ -171,6 +208,7 @@ copyInBlock pt destloc srcloc = do
         (sliceMemLoc destloc destslice')
         (sliceMemLoc srcloc srcslice')
     _ -> do
+      beforeBlockWrite
       blockCoverSpace (map sExt32 dims) $ \is ->
         lmadCopy
           pt
@@ -236,6 +274,19 @@ prepareIntraBlockSegHist segments tblock_size =
 
           pure (Just l', f l' (Space "shared") local_subhistos)
 
+-- | The virtualisation that 'blockCoverSegSpace' will actually use for this
+-- index space.  Maybe we can statically detect that the requested one is really
+-- a 'SegNoVirtFull', and generate ever-so-slightly simpler code.  Covering an
+-- index space twice has to know this, as it decides whether the cover loops -
+-- and so introduces a scope of its own for the indexes.
+blockCoverVirt :: SegVirt -> SegSpace -> InKernelGen SegVirt
+blockCoverVirt virt space = do
+  tblock_size <- kernelBlockSize . kernelConstants <$> askEnv
+  pure $
+    if map pe64 (segSpaceDims space) == [tblock_size]
+      then SegNoVirtFull (SegSeqDims [])
+      else virt
+
 blockCoverSegSpace :: SegVirt -> SegSpace -> InKernelGen () -> InKernelGen ()
 blockCoverSegSpace virt space m = do
   let (ltids, dims) = unzip $ unSegSpace space
@@ -243,24 +294,23 @@ blockCoverSegSpace virt space m = do
 
   constants <- kernelConstants <$> askEnv
   let tblock_size = kernelBlockSize constants
-  -- Maybe we can statically detect that this is actually a
-  -- SegNoVirtFull and generate ever-so-slightly simpler code.
-  let virt' = if dims' == [tblock_size] then SegNoVirtFull (SegSeqDims []) else virt
+  virt' <- blockCoverVirt virt space
   case virt' of
     SegVirt -> do
-      iters <- M.lookup dims . kernelChunkItersMap . kernelConstants <$> askEnv
-      case iters of
-        Nothing -> do
-          iterations <- dPrimVE "iterations" $ product $ map sExt32 dims'
-          blockLoop iterations $ \i -> do
+      iterations <- dPrimVE "iterations" $ product $ map sExt32 dims'
+      let onIteration i = do
             dIndexSpace (zip ltids dims') $ sExt64 i
             m
-        Just num_chunks -> localOps threadOperations $ do
-          let ltid = kernelLocalThreadId constants
-          sFor "chunk_i" num_chunks $ \chunk_i -> do
-            i <- dPrimVE "i" $ chunk_i * sExt32 tblock_size + ltid
-            dIndexSpace (zip ltids dims') $ sExt64 i
-            sWhen (inBounds (Slice (map (DimFix . le64) ltids)) dims') m
+      full_chunks <- M.lookup dims . kernelFullChunksMap . kernelConstants <$> askEnv
+      case full_chunks of
+        Nothing -> blockLoop iterations onIteration
+        Just num_full_chunks ->
+          peeledKernelLoop
+            (kernelLocalThreadId constants)
+            (sExt32 tblock_size)
+            num_full_chunks
+            iterations
+            onIteration
     SegNoVirt -> localOps threadOperations $ do
       zipWithM_ dPrimV_ ltids =<< localThreadIDs dims
       sWhen (isActive $ zip ltids dims) m
@@ -280,7 +330,8 @@ compileBlockExp (Pat [pe]) (BasicOp (Opaque _ se)) =
 -- The static arrays stuff does not work inside kernels.
 compileBlockExp (Pat [dest]) (BasicOp (ArrayVal vs t)) =
   compileBlockExp (Pat [dest]) (BasicOp (ArrayLit (map Constant vs) (Prim t)))
-compileBlockExp (Pat [dest]) (BasicOp (ArrayLit es _)) =
+compileBlockExp (Pat [dest]) (BasicOp (ArrayLit es _)) = do
+  beforeBlockWrite
   forM_ (zip [0 ..] es) $ \(i, e) ->
     copyDWIMFix (patElemName dest) [fromIntegral (i :: Int64)] e []
 compileBlockExp _ (BasicOp (UpdateAcc safety acc is vs)) = do
@@ -288,6 +339,7 @@ compileBlockExp _ (BasicOp (UpdateAcc safety acc is vs)) = do
   sWhen (ltid .==. 0) $ updateAcc safety acc is vs
   sOp $ Imp.Barrier Imp.FenceLocal
 compileBlockExp (Pat [dest]) (BasicOp (Replicate ds se)) | ds /= mempty = do
+  beforeBlockWrite
   flat <- newVName "rep_flat"
   is <- replicateM (arrayRank dest_t) (newVName "rep_i")
   let is' = map le64 is
@@ -297,6 +349,7 @@ compileBlockExp (Pat [dest]) (BasicOp (Replicate ds se)) | ds /= mempty = do
   where
     dest_t = patElemType dest
 compileBlockExp (Pat [dest]) (BasicOp (Iota n e s it)) = do
+  beforeBlockWrite
   n' <- toExp n
   e' <- toExp e
   s' <- toExp s
@@ -331,7 +384,7 @@ compileBlockExp dest e = do
   -- Avoid that by always doing an error sync here.  Potential
   -- improvement: only do this if any errors are pending (this could
   -- also be handled in later codegen).
-  when (doSync e) $ sOp $ Imp.ErrorSync Imp.FenceLocal
+  when (doSync e) $ sOp $ Imp.ErrorSync Imp.FenceLocal mempty
   defCompileExp dest e
   where
     doSync Loop {} = True
@@ -354,221 +407,444 @@ blockAlloc (Pat [mem]) _ _ =
 blockAlloc dest _ _ =
   error $ "Invalid target for in-kernel allocation: " ++ show dest
 
+-- | How many elements an operand array for 'blockScan' must be backed by, given
+-- the number of elements actually scanned and the return types of the operator.
+-- Array-typed elements are kept twice over; see 'blockScan'.
+blockScanElems :: Imp.TExp Int64 -> [Type] -> Imp.TExp Int64
+blockScanElems n ts
+  | all primType ts = n
+  | otherwise = 2 * n
+
+-- | A shared memory array of @elems@ values of type @elem_t@, staging the
+-- operands of a 'blockScan' or 'blockReduce'. Note that 'blockScan' needs
+-- memory past the index space it scans, and that excess is deliberately left
+-- outside the shape (but is given by @elems@), as nothing but 'blockScan' may
+-- touch it.
+sharedStagingArray ::
+  Name -> Type -> Imp.TExp Int64 -> Shape -> InKernelGen VName
+sharedStagingArray desc elem_t elems shape = do
+  mem <-
+    sAlloc (desc <> "_mem") (Imp.bytes $ elems * unCount (typeSize elem_t)) $
+      Space "shared"
+  sArrayInMem desc (elemType elem_t) shape mem
+
+-- | Will a single thread be responsible for more than one element of this index
+-- space? If so, a value computed for one element in one phase of a multi-phase
+-- operation cannot be kept in a scalar variable until a later phase, as the
+-- thread will by then have overwritten it with the value belonging to some
+-- other element.
+severalElemsPerThread :: SegVirt -> Bool
+severalElemsPerThread SegVirt = True
+severalElemsPerThread SegNoVirt = False
+severalElemsPerThread (SegNoVirtFull (SegSeqDims seq_dims)) = not $ null seq_dims
+
+-- | Compile a block-level 'SegScan'. This proceeds in three phases, separated
+-- by barriers:
+--
+-- 1. The kernel body is run to produce the scan inputs as distinct arrays.
+--
+-- 2. The scan itself is performed.
+--
+-- 3. Finally the post operator is applied to the scan results.
+--
+-- Everything that has to survive a barrier lives in shared memory, and because
+-- the index space may be virtualised (such that a thread handles more than one
+-- element), that includes the map results of the kernel body.
+compileBlockScan ::
+  Pat LetDecMem ->
+  SegLevel ->
+  SegSpace ->
+  KernelBody GPUMem ->
+  [SegBinOp GPUMem] ->
+  SegPostOp GPUMem ->
+  InKernelGen ()
+compileBlockScan pat lvl space body scans post_op = do
+  compileFlatId space
+
+  -- Whether a thread ends up handling several elements of the index space
+  -- decides both where the map results have to live, and how the post operator
+  -- gets at the indexes again.
+  virt <- blockCoverVirt (segVirt lvl) space
+
+  scan_arrs <- mapM scanArray scan_ts
+  map_dests <- mapM (mapResDest virt) map_ts
+
+  dScope Nothing $ scopeOfLParams $ lambdaParams post_lam
+
+  computeScanInputs virt scan_arrs map_dests
+  sOp $ Imp.ErrorSync Imp.FenceLocal mempty
+  doScan virt scan_arrs
+  applyPostOp virt scan_arrs map_dests
+
+  sOp $ Imp.Barrier Imp.FenceGlobal
+  where
+    (ltids, dims) = unzip $ unSegSpace space
+    dims' = map pe64 dims
+    [scan] = scans
+    post_lam = segPostOpLambda post_op
+    num_scan_res = length $ segBinOpNeutral scan
+    (scan_pars, map_pars) = splitAt num_scan_res $ lambdaParams post_lam
+    (body_scan_res, body_map_res) = splitAt num_scan_res $ bodyResult body
+    scan_ts = concatMap shpT scans
+    shpT op = (segBinOpShape op,) <$> lambdaReturnType (segBinOpLambda op)
+    map_ts = map ((mempty,) . paramType) map_pars
+
+    shapeFor s t =
+      arrayShape $ foldr (flip arrayOfRow) (arrayOfShape t s) dims
+
+    -- One value per element of the index space, plus whatever 'blockScan'
+    -- needs past that.
+    scanArray (s, t) =
+      sharedStagingArray
+        "scan_out"
+        (t `arrayOfShape` s)
+        (blockScanElems (product dims') (lambdaReturnType (segBinOpLambda scan)))
+        (shapeFor s t)
+
+    -- Map results are not operands of the scan, so one value per element of
+    -- the index space is all they need.
+    mapArray (s, t) =
+      sharedStagingArray
+        "map_out"
+        (t `arrayOfShape` s)
+        (product dims')
+        (shapeFor s t)
+
+    -- Where does a map result produced by the kernel body live until the post
+    -- operator needs it? A shared memory array when a thread handles several
+    -- elements, as a scalar would by then have been overwritten; otherwise the
+    -- post operator parameter itself. Accumulators are phantoms in ImpGen, so
+    -- they need no storage at all.
+    mapResDest virt (s, t)
+      | isAcc t = pure Nothing
+      | severalElemsPerThread virt = Just <$> mapArray (s, t)
+      | otherwise = pure Nothing
+
+    seg_flag = case dims' of
+      [_] -> Nothing -- Nonsegmented.
+      _ -> Just $ crossesSegment $ last dims'
+
+    -- Run the kernel body for every element of the index space, stashing the
+    -- scan inputs - and the map results, if they cannot be kept in scalars -
+    -- in shared memory.
+    computeScanInputs virt scan_arrs map_dests =
+      blockCoverSegSpace virt space $
+        compileStms mempty (bodyStms body) $ do
+          let ltids' = map Imp.le64 ltids
+          forM_ (zip scan_arrs body_scan_res) $ \(arr, res) ->
+            copyDWIMFix arr ltids' (kernelResultSubExp res) []
+
+          sComment "stash map results for the post operator" $
+            forM_ (zip3 map_pars map_dests body_map_res) $ \(par, dest, res) ->
+              case dest of
+                Just arr -> copyDWIMFix arr ltids' (kernelResultSubExp res) []
+                Nothing -> copyDWIMFix (paramName par) [] (kernelResultSubExp res) []
+
+    -- blockScan needs to treat the scan input as a one-dimensional array of
+    -- scan elements, so we invent some new flattened arrays here.
+    doScan virt scan_arrs = do
+      dims_flat <- dPrimV "dims_flat" $ product dims'
+      arrs_flat <- mapM (flattenArray (length dims') dims_flat) scan_arrs
+      case virt of
+        SegVirt ->
+          virtualisedBlockScan
+            seg_flag
+            (sExt32 $ tvExp dims_flat)
+            (segBinOpLambda scan)
+            arrs_flat
+        _ ->
+          blockScan
+            seg_flag
+            (product dims')
+            (product dims')
+            (segBinOpLambda scan)
+            arrs_flat
+
+    applyPostOp virt scan_arrs map_dests
+      | severalElemsPerThread virt =
+          blockCoverSegSpace virt space postOp
+      | otherwise =
+          -- In this case the ltids from computeScanInputs are still in scope.
+          sWhen (isActive $ zip ltids dims) $ localOps threadOperations postOp
+      where
+        ltids' = map Imp.le64 ltids
+        res = fmap resSubExp $ bodyResult $ lambdaBody post_lam
+        postOp = do
+          sComment "bind scan results to post lambda params" $
+            forM_ (zip scan_pars scan_arrs) $ \(par, arr) ->
+              copyDWIMFix (paramName par) [] (Var arr) ltids'
+
+          sComment "bind map results to post lambda params" $
+            forM_ (zip map_pars map_dests) $ \(par, dest) ->
+              forM_ dest $ \arr ->
+                copyDWIMFix (paramName par) [] (Var arr) ltids'
+
+          sComment "compute post op." $
+            compileStms mempty (bodyStms $ lambdaBody post_lam) $
+              sComment "write values" $
+                forM_ (zip (patElems pat) res) $ \(pe, subexp) ->
+                  copyDWIMFix (patElemName pe) ltids' subexp []
+
+isEmptySpace :: SegSpace -> Imp.TExp Bool
+isEmptySpace = (.==. 0) . product . map pe64 . segSpaceDims
+
+-- | Compile a block-level 'SegRed'. Unless the index space is virtualised, the
+-- kernel body is first run for the entire index space, with the results stashed
+-- in shared memory, which is then reduced. A virtualised index space is instead
+-- handled one block-sized chunk at a time - chunks of the /flattened/ space,
+-- when there are several segments - so that we need no more shared memory than
+-- there are threads in the block.
+compileBlockRed ::
+  Pat LetDecMem ->
+  SegLevel ->
+  SegSpace ->
+  KernelBody GPUMem ->
+  [SegBinOp GPUMem] ->
+  InKernelGen ()
+compileBlockRed pat lvl space body ops = do
+  compileFlatId space
+
+  sIf (isEmptySpace space) emptyCase $ do
+    virt <- blockCoverVirt (segVirt lvl) space
+    case (virt, dims') of
+      (SegVirt, [dim']) -> chunkedCase dim'
+      (SegVirt, _) -> segmentedChunkedCase
+      (_, [dim']) -> stageWholeSpace (product dims') $ singleSegmentCase dim'
+      _ -> stageWholeSpace (blockScanElems (product dims') red_ts) segmentedCase
+  where
+    (ltids, dims) = unzip $ unSegSpace space
+    dims' = map pe64 dims
+    (red_pes, map_pes) = splitAt (segBinOpResults ops) $ patElems pat
+    (body_red_res, body_map_res) =
+      splitAt (segBinOpResults ops) $ bodyResult body
+    red_ts = concatMap (lambdaReturnType . segBinOpLambda) ops
+    forOps :: [a] -> [[a]]
+    forOps = chunks $ map (length . segBinOpNeutral) ops
+
+    -- Shared memory for @elems@ values per reduction operand, declared with
+    -- the given shape.
+    sharedArrays elems shape =
+      forM red_ts $ \t ->
+        sharedStagingArray "red_arr" t elems (shape <> arrayShape t)
+
+    -- Write the reduction results, read at @src@ in the staging arrays, to
+    -- @dest@ in the destinations.
+    saveResults dest tmps_for_ops src =
+      sComment "Save result of reduction." $
+        forM_ (zip red_pes $ concat tmps_for_ops) $ \(pe, arr) ->
+          copyDWIM (patElemName pe) dest (Var arr) src
+
+    -- The result of the chunks so far accumulates at @dest_is@ in the
+    -- destination, so the carry is incorporated by folding the destination into
+    -- the chunk's first element; the reduction or scan that follows propagates
+    -- it through the rest of the chunk.
+    incorporateCarry due dest_is tmps_for_ops = do
+      ltid <- kernelLocalThreadId . kernelConstants <$> askEnv
+      sComment "possibly incorporate carry" . localOps threadOperations $
+        sWhen (due .&&. ltid .==. 0) $
+          forM_ (zip3 ops tmps_for_ops (forOps red_pes)) $ \(op, tmps, pes) ->
+            applyRenamedLambda
+              (segBinOpLambda op)
+              (map (,[DimFix 0]) tmps)
+              ( map ((,dest_is) . Var . patElemName) pes
+                  ++ map ((,[DimFix 0]) . Var) tmps
+              )
+
+    -- Run the segop body for the point of the index space that the thread's
+    -- index variables are currently bound to, saving the reduction inputs at
+    -- @is@ in the given @tmp_arrs@. Map results go straight to their
+    -- destinations.
+    runBody tmp_arrs is =
+      compileStms mempty (bodyStms body) $ do
+        forM_ (zip tmp_arrs body_red_res) $ \(dest, res) ->
+          copyDWIMFix dest is (kernelResultSubExp res) []
+        zipWithM_ (compileThreadResult space) map_pes body_map_res
+
+    emptyCase = do
+      -- This is the result if there are no chunks at all.
+      sComment "set result to neutral element" $
+        blockCoverSpace (map pe64 $ init dims) $ \is ->
+          forM_ (zip red_pes $ concatMap segBinOpNeutral ops) $ \(pe, ne) ->
+            copyDWIMFix (patElemName pe) is ne []
+
+    -- Run the kernel body for the entire index space, staging the results in
+    -- shared memory, then reduce them with the passed-in continuation.
+    stageWholeSpace elems k = do
+      tmp_arrs <- sharedArrays elems $ Shape dims
+      blockCoverSegSpace (segVirt lvl) space $
+        runBody tmp_arrs (map Imp.le64 ltids)
+      sOp $ Imp.ErrorSync Imp.FenceLocal mempty
+      k $ forOps tmp_arrs
+
+    -- A single segment, virtualised. We run the kernel body for one block-sized
+    -- chunk at a time, reduce that chunk, and carry the result into the next
+    -- chunk.
+    chunkedCase dim' = do
+      tblock_size <- kernelBlockSizeCount . kernelConstants <$> askEnv
+      ltid <- kernelLocalThreadId . kernelConstants <$> askEnv
+      -- A chunk is never larger than the block, nor than the index space
+      -- itself, so that is all the shared memory we need.
+      tmp_arrs <-
+        sharedArrays (sMin64 dim' (pe64 (unCount tblock_size))) $
+          Shape [unCount tblock_size]
+      let tmps_for_ops = forOps tmp_arrs
+          [ltid_name] = ltids
+
+      blockChunkLoop (sExt32 dim') $ \chunk_start chunk_size -> do
+        sComment "run the kernel body for this chunk" . localOps threadOperations $ do
+          dPrimV_ ltid_name $ sExt64 chunk_start + sExt64 ltid
+          sWhen (Imp.le64 ltid_name .<. dim') $
+            runBody tmp_arrs [sExt64 ltid]
+
+        sOp $ Imp.ErrorSync Imp.FenceLocal mempty
+
+        incorporateCarry (chunk_start .>. 0) [] tmps_for_ops
+
+        sOp $ Imp.ErrorSync Imp.FenceLocal mempty
+
+        forM_ (zip ops tmps_for_ops) $ \(op, tmps) ->
+          blockReduce (sExt32 (tvExp chunk_size)) (segBinOpLambda op) tmps
+
+        sOp $ Imp.ErrorSync Imp.FenceLocal mempty
+
+        saveResults [] tmps_for_ops [DimFix 0]
+
+        -- Everyone must be done reading the result before the next chunk
+        -- overwrites it.
+        sOp $ Imp.Barrier Imp.FenceLocal
+
+    -- Multiple segments, virtualised. We go through the flattened index space
+    -- one block-sized chunk at a time: run the segop body for the chunk, scan
+    -- the chunk with the segment flags, then let every thread whose element is
+    -- the last of its segment write that segment's result. The running value of
+    -- a segment that continues past the end of the chunk is carried into the
+    -- next chunk.
+    --
+    -- Chunking the flattened space rather than taking whole segments at a time
+    -- keeps every thread busy no matter how the segment size relates to the
+    -- block size, and needs no separate strategy for segments larger than the
+    -- block.
+    segmentedChunkedCase = do
+      tblock_size <- kernelBlockSizeCount . kernelConstants <$> askEnv
+      ltid <- kernelLocalThreadId . kernelConstants <$> askEnv
+      let w = product dims'
+          -- A chunk is never larger than the block, nor than the index space
+          -- itself, so that is all the shared memory we need.
+          chunk_elems = sMin64 w $ pe64 $ unCount tblock_size
+          seg_flag = crossesSegment $ last dims'
+      tmp_arrs <-
+        sharedArrays (blockScanElems chunk_elems red_ts) $
+          Shape [unCount tblock_size]
+      let tmps_for_ops = forOps tmp_arrs
+
+      blockChunkLoop (sExt32 w) $ \chunk_start chunk_size -> do
+        flat_idx <- dPrimVE "flat_idx" $ sExt64 chunk_start + sExt64 ltid
+        in_bounds <- dPrimVE "in_bounds" $ flat_idx .<. w
+        dIndexSpace (zip ltids dims') flat_idx
+
+        sComment "run segred body for this chunk" . localOps threadOperations $
+          sWhen in_bounds $
+            runBody tmp_arrs [sExt64 ltid]
+
+        sOp $ Imp.ErrorSync Imp.FenceLocal mempty
+
+        let (crosses_segment, shifted) =
+              chunkSegFlags (Just seg_flag) chunk_start
+
+        -- Thread zero is at @chunk_start@, so its segment index is that of the
+        -- segment the carry belongs to - the one the preceding chunk ended in.
+        incorporateCarry
+          (chunk_start .>. 0 .&&. bNot crosses_segment)
+          (map (DimFix . Imp.le64) (init ltids))
+          tmps_for_ops
+
+        sOp $ Imp.ErrorSync Imp.FenceLocal mempty
+
+        -- Scan the currente chunk.
+        forM_ (zip ops tmps_for_ops) $ \(op, tmps) ->
+          blockScan shifted chunk_elems (tvExp chunk_size) (segBinOpLambda op) tmps
+
+        sOp $ Imp.ErrorSync Imp.FenceLocal mempty
+
+        -- A thread whose element is the last of its segment holds that
+        -- segment's final result. The thread holding the last element of the
+        -- chunk holds the running result of a segment that continues into the
+        -- next chunk, which that chunk then reads back as its carry.
+        ends_segment <-
+          dPrimVE "ends_segment" $ Imp.le64 (last ltids) .==. last dims' - 1
+        ends_chunk <-
+          dPrimVE "ends_chunk" $ sExt64 ltid .==. tvExp chunk_size - 1
+        localOps threadOperations $
+          sWhen (in_bounds .&&. (ends_segment .||. ends_chunk)) $
+            saveResults
+              (map (DimFix . Imp.le64) (init ltids))
+              tmps_for_ops
+              [DimFix $ sExt64 ltid]
+
+        -- Everyone must be done reading the chunk before the next one
+        -- overwrites it, and the carry must be visible to the next chunk.
+        fence <- fenceForArrays $ map patElemName red_pes
+        sOp $ Imp.Barrier fence
+
+    -- A single segment - this we can handle directly with a block-level
+    -- reduction.
+    singleSegmentCase dim' tmps_for_ops = do
+      forM_ (zip ops tmps_for_ops) $ \(op, tmps) ->
+        blockReduce (sExt32 dim') (segBinOpLambda op) tmps
+      sOp $ Imp.ErrorSync Imp.FenceLocal mempty
+      saveResults [] tmps_for_ops [DimFix 0]
+      sOp $ Imp.ErrorSync Imp.FenceLocal mempty
+
+    -- Multiple segments, with the whole index space staged in shared memory.
+    -- These are turned into (regular) segmented scans, of which we then pick
+    -- the last element of each segment. It is possible that this can be done
+    -- better, but at least this approach is simple.
+    segmentedCase tmps_for_ops = do
+      -- The scans operate on flattened arrays. This does not involve copying
+      -- anything; merely playing with the index function.
+      dims_flat <- dPrimV "dims_flat" $ product dims'
+
+      forM_ (zip ops tmps_for_ops) $ \(op, tmps) -> do
+        tmps_flat <- mapM (flattenArray (length dims') dims_flat) tmps
+        blockScan
+          (Just $ crossesSegment $ last dims')
+          (product dims')
+          (product dims')
+          (segBinOpLambda op)
+          tmps_flat
+
+      sOp $ Imp.ErrorSync Imp.FenceLocal mempty
+
+      saveResults [] tmps_for_ops lastInSegment
+
+      sOp $ Imp.Barrier Imp.FenceLocal
+
+    lastInSegment =
+      map (unitSlice 0) (init dims') ++ [DimFix $ last dims' - 1]
+
 compileBlockOp :: OpCompiler GPUMem KernelEnv Imp.KernelOp
 compileBlockOp pat (Alloc size space) =
   blockAlloc pat size space
-compileBlockOp pat (Inner (SegOp (SegMap lvl space _ body))) = do
+compileBlockOp pat (Inner (SegOp op)) = do
+  beforeBlockWrite
+  compileBlockSegOp pat op
+compileBlockOp pat _ =
+  compilerBugS $ "compileBlockOp: cannot compile rhs of binding " ++ prettyString pat
+
+compileBlockSegOp :: Pat LetDecMem -> SegOp SegLevel GPUMem -> InKernelGen ()
+compileBlockSegOp pat (SegMap lvl space _ body) = do
   compileFlatId space
 
   blockCoverSegSpace (segVirt lvl) space $
     compileStms mempty (bodyStms body) $
       zipWithM_ (compileThreadResult space) (patElems pat) $
         bodyResult body
-  sOp $ Imp.ErrorSync Imp.FenceLocal
-compileBlockOp pat (Inner (SegOp (SegScan lvl space _ body scans post_op))) = do
-  compileFlatId space
-
-  let (ltids, dims) = unzip $ unSegSpace space
-      dims' = map pe64 dims
-      [scan] = scans
-      shpT op = (segBinOpShape op,) <$> lambdaReturnType (segBinOpLambda op)
-      scan_ts = concatMap shpT scans
-      shpOfT t s =
-        arrayShape $
-          foldr (flip arrayOfRow) (arrayOfShape t s) $
-            segSpaceDims space
-      (scan_pars, map_pars) =
-        splitAt (length $ segBinOpNeutral scan) $ lambdaParams $ segPostOpLambda post_op
-      (body_scan_res, body_map_res) =
-        splitAt (length $ segBinOpNeutral scan) $ bodyResult body
-
-  scan_out <- forM scan_ts $ \(s, t) ->
-    sAllocArray "scan_out" (elemType t) (shpOfT t s) $ Space "shared"
-
-  dScope Nothing $ scopeOfLParams $ lambdaParams $ segPostOpLambda post_op
-
-  blockCoverSegSpace (segVirt lvl) space $
-    compileStms mempty (bodyStms body) $ do
-      forM_ (zip scan_out body_scan_res) $ \(dest, res) ->
-        copyDWIMFix
-          dest
-          (map Imp.le64 ltids)
-          (kernelResultSubExp res)
-          []
-
-      sComment "bind map results to post lambda params" $
-        forM_ (zip map_pars body_map_res) $ \(par, res) ->
-          copyDWIMFix
-            (paramName par)
-            []
-            (kernelResultSubExp res)
-            []
-
-  sOp $ Imp.ErrorSync Imp.FenceLocal
-
-  let segment_size = last dims'
-      crossesSegment from to =
-        (sExt64 to - sExt64 from) .>. (sExt64 to `rem` segment_size)
-
-  -- blockScan needs to treat the scan output as a one-dimensional
-  -- array of scan elements, so we invent some new flattened arrays
-  -- here.
-  dims_flat <- dPrimV "dims_flat" $ product dims'
-  arrs_flat <-
-    mapM (flattenArray (length dims') dims_flat) scan_out
-
-  case segVirt lvl of
-    SegVirt ->
-      virtualisedBlockScan
-        (Just crossesSegment)
-        (sExt32 $ tvExp dims_flat)
-        (segBinOpLambda scan)
-        arrs_flat
-    _ ->
-      blockScan
-        (Just crossesSegment)
-        (product dims')
-        (product dims')
-        (segBinOpLambda scan)
-        arrs_flat
-
-  -- FIXME: we actually need something like blockCoverSegSpacee here, although in
-  -- practice we currently do not generate virtualised scans.
-  sWhen (isActive $ zip ltids dims) . localOps threadOperations $ do
-    sComment "bind scan results to post lambda params" $
-      forM_ (zip scan_pars scan_out) $ \(par, acc) ->
-        copyDWIMFix (paramName par) [] (Var acc) (map Imp.le64 ltids)
-
-    let res = fmap resSubExp $ bodyResult $ lambdaBody $ segPostOpLambda post_op
-    sComment "compute post op." $
-      compileStms mempty (bodyStms $ lambdaBody $ segPostOpLambda post_op) $ do
-        sComment "write values" $
-          forM_ (zip (patElems pat) res) $ \(pe, subexp) ->
-            copyDWIMFix (patElemName pe) (map le64 ltids) subexp []
-
-  sOp $ Imp.Barrier Imp.FenceGlobal
-compileBlockOp pat (Inner (SegOp (SegRed lvl space _ body ops))) = do
-  compileFlatId space
-
-  let dims' = map pe64 dims
-      mkTempArr t =
-        sAllocArray "red_arr" (elemType t) (Shape dims <> arrayShape t) $ Space "shared"
-
-  tmp_arrs <- mapM mkTempArr $ concatMap (lambdaReturnType . segBinOpLambda) ops
-  blockCoverSegSpace (segVirt lvl) space $
-    compileStms mempty (bodyStms body) $ do
-      let (red_res, map_res) =
-            splitAt (segBinOpResults ops) $ bodyResult body
-      forM_ (zip tmp_arrs red_res) $ \(dest, res) ->
-        copyDWIMFix dest (map Imp.le64 ltids) (kernelResultSubExp res) []
-      zipWithM_ (compileThreadResult space) map_pes map_res
-
-  sOp $ Imp.ErrorSync Imp.FenceLocal
-
-  let tmps_for_ops = chunks (map (length . segBinOpNeutral) ops) tmp_arrs
-  case segVirt lvl of
-    SegVirt -> virtCase dims' tmps_for_ops
-    _ -> nonvirtCase dims' tmps_for_ops
-  where
-    (ltids, dims) = unzip $ unSegSpace space
-    (red_pes, map_pes) = splitAt (segBinOpResults ops) $ patElems pat
-
-    virtCase [dim'] tmps_for_ops = do
-      ltid <- kernelLocalThreadId . kernelConstants <$> askEnv
-      blockChunkLoop (sExt32 dim') $ \chunk_start chunk_size -> do
-        sComment "possibly incorporate carry" $
-          sWhen (chunk_start .>. 0 .&&. ltid .==. 0) $
-            forM_ (zip ops tmps_for_ops) $ \(op, tmps) ->
-              applyRenamedLambda
-                (segBinOpLambda op)
-                (map (,[DimFix $ sExt64 chunk_start]) tmps)
-                ( map ((,[]) . Var . patElemName) red_pes
-                    ++ map ((,[DimFix $ sExt64 chunk_start]) . Var) tmps
-                )
-
-        sOp $ Imp.ErrorSync Imp.FenceLocal
-
-        forM_ (zip ops tmps_for_ops) $ \(op, tmps) -> do
-          tmps_chunks <- mapM (sliceArray (sExt64 chunk_start) chunk_size) tmps
-          blockReduce (sExt32 (tvExp chunk_size)) (segBinOpLambda op) tmps_chunks
-
-        sOp $ Imp.ErrorSync Imp.FenceLocal
-
-        sComment "Save result of reduction." $
-          forM_ (zip red_pes $ concat tmps_for_ops) $ \(pe, arr) ->
-            copyDWIMFix (patElemName pe) [] (Var arr) [sExt64 chunk_start]
-
-    --
-    virtCase dims' tmps_for_ops = do
-      dims_flat <- dPrimV "dims_flat" $ product dims'
-      let segment_size = last dims'
-          crossesSegment from to =
-            (sExt64 to - sExt64 from) .>. (sExt64 to `rem` sExt64 segment_size)
-
-      forM_ (zip ops tmps_for_ops) $ \(op, tmps) -> do
-        tmps_flat <- mapM (flattenArray (length dims') dims_flat) tmps
-        virtualisedBlockScan
-          (Just crossesSegment)
-          (sExt32 $ tvExp dims_flat)
-          (segBinOpLambda op)
-          tmps_flat
-
-      sOp $ Imp.ErrorSync Imp.FenceLocal
-
-      sComment "Save result of reduction." $
-        forM_ (zip red_pes $ concat tmps_for_ops) $ \(pe, arr) ->
-          copyDWIM
-            (patElemName pe)
-            []
-            (Var arr)
-            (map (unitSlice 0) (init dims') ++ [DimFix $ last dims' - 1])
-
-      sOp $ Imp.Barrier Imp.FenceLocal
-
-    -- Nonsegmented case (or rather, a single segment) - this we can
-    -- handle directly with a block-level reduction.
-    nonvirtCase [dim'] tmps_for_ops = do
-      forM_ (zip ops tmps_for_ops) $ \(op, tmps) ->
-        blockReduce (sExt32 dim') (segBinOpLambda op) tmps
-      sOp $ Imp.ErrorSync Imp.FenceLocal
-      sComment "Save result of reduction." $
-        forM_ (zip red_pes $ concat tmps_for_ops) $ \(pe, arr) ->
-          copyDWIMFix (patElemName pe) [] (Var arr) [0]
-      sOp $ Imp.ErrorSync Imp.FenceLocal
-
-    -- Segmented intra-block reductions are turned into (regular)
-    -- segmented scans.  It is possible that this can be done
-    -- better, but at least this approach is simple.
-    nonvirtCase dims' tmps_for_ops = do
-      -- blockScan operates on flattened arrays.  This does not
-      -- involve copying anything; merely playing with the index
-      -- function.
-      dims_flat <- dPrimV "dims_flat" $ product dims'
-      let segment_size = last dims'
-          crossesSegment from to =
-            (sExt64 to - sExt64 from) .>. (sExt64 to `rem` sExt64 segment_size)
-
-      forM_ (zip ops tmps_for_ops) $ \(op, tmps) -> do
-        tmps_flat <- mapM (flattenArray (length dims') dims_flat) tmps
-        blockScan
-          (Just crossesSegment)
-          (product dims')
-          (product dims')
-          (segBinOpLambda op)
-          tmps_flat
-
-      sOp $ Imp.ErrorSync Imp.FenceLocal
-
-      sComment "Save result of reduction." $
-        forM_ (zip red_pes $ concat tmps_for_ops) $ \(pe, arr) ->
-          copyDWIM
-            (patElemName pe)
-            []
-            (Var arr)
-            (map (unitSlice 0) (init dims') ++ [DimFix $ last dims' - 1])
-
-      sOp $ Imp.Barrier Imp.FenceLocal
-compileBlockOp pat (Inner (SegOp (SegHist lvl space _ kbody ops))) = do
+  sOp $ Imp.ErrorSync Imp.FenceLocal mempty
+compileBlockSegOp pat (SegScan lvl space _ body scans post_op) =
+  compileBlockScan pat lvl space body scans post_op
+compileBlockSegOp pat (SegRed lvl space _ body ops) =
+  compileBlockRed pat lvl space body ops
+compileBlockSegOp pat (SegHist lvl space _ kbody ops) = do
   compileFlatId space
   let (ltids, dims) = unzip $ unSegSpace space
 
@@ -611,9 +887,7 @@ compileBlockOp pat (Inner (SegOp (SegHist lvl space _ kbody ops))) = do
                   copyDWIMFix (paramName p) [] v is
                 do_op (bin_is ++ is)
 
-  sOp $ Imp.ErrorSync Imp.FenceLocal
-compileBlockOp pat _ =
-  compilerBugS $ "compileBlockOp: cannot compile rhs of binding " ++ prettyString pat
+  sOp $ Imp.ErrorSync Imp.FenceLocal mempty
 
 -- | The operations for block-level kernels.
 blockOperations :: Operations GPUMem KernelEnv Imp.KernelOp
@@ -742,7 +1016,7 @@ type SegOpSizes = S.Set [SubExp]
 -- | Various useful precomputed information for block-level SegOps.
 data Precomputed = Precomputed
   { pcSegOpSizes :: SegOpSizes,
-    pcChunkItersMap :: M.Map [SubExp] (Imp.TExp Int32)
+    pcFullChunksMap :: M.Map [SubExp] (Imp.TExp Int32)
   }
 
 -- | Find the sizes of nested parallelism in a t'SegOp' body.
@@ -771,13 +1045,16 @@ segOpSizes = onStms
 precomputeConstants :: Count BlockSize (Imp.TExp Int64) -> Stms GPUMem -> CallKernelGen Precomputed
 precomputeConstants tblock_size stms = do
   let sizes = segOpSizes stms
-  iters_map <- M.fromList <$> mapM mkMap (S.toList sizes)
-  pure $ Precomputed sizes iters_map
+  -- Constant sizes are left to the kernel; see Note [Peeled block loops].
+  full_chunks_map <-
+    M.fromList <$> mapM mkMap (filter (any (isJust . subExpVar)) (S.toList sizes))
+  pure $ Precomputed sizes full_chunks_map
   where
     mkMap dims = do
       let n = product $ map Imp.pe64 dims
-      num_chunks <- dPrimVE "num_chunks" $ sExt32 $ n `ceilDiv` unCount tblock_size
-      pure (dims, num_chunks)
+      num_full_chunks <-
+        dPrimVE "num_full_chunks" $ sExt32 $ n `quot` unCount tblock_size
+      pure (dims, num_full_chunks)
 
 -- | Make use of various precomputed constants.
 precomputedConstants :: Precomputed -> InKernelGen a -> InKernelGen a
@@ -789,7 +1066,7 @@ precomputedConstants pre m = do
           { kernelConstants =
               (kernelConstants env)
                 { kernelLocalIdMap = new_ids,
-                  kernelChunkItersMap = pcChunkItersMap pre
+                  kernelFullChunksMap = pcFullChunksMap pre
                 }
           }
   localEnv f m

@@ -124,14 +124,14 @@ compileProg mode class_name prog = do
                 [Assign (Var "default_threshold") $ Var "optarg"]
             },
           Option
-            { optionLongName = "default-group-size",
+            { optionLongName = "default-thread-block-size",
               optionShortName = Nothing,
               optionArgument = RequiredArgument "int",
               optionAction =
                 [Assign (Var "default_group_size") $ Var "optarg"]
             },
           Option
-            { optionLongName = "default-num-groups",
+            { optionLongName = "default-grid-size",
               optionShortName = Nothing,
               optionArgument = RequiredArgument "int",
               optionAction =
@@ -184,7 +184,7 @@ compileProg mode class_name prog = do
       options
       prog'
   where
-    operations :: Operations Imp.OpenCL ()
+    operations :: Operations Imp.HostOp ()
     operations =
       Operations
         { opsCompiler = callKernel,
@@ -222,7 +222,7 @@ compileBlockDim :: Imp.BlockDim -> CompilerM op s PyExp
 compileBlockDim (Left e) = asLong <$> compileExp e
 compileBlockDim (Right e) = pure $ compileConstExp e
 
-callKernel :: OpCompiler Imp.OpenCL ()
+callKernel :: OpCompiler Imp.HostOp ()
 callKernel (Imp.GetSize v key) = do
   v' <- compileVar v
   stm $ Assign v' $ Index (getParamByKey key) (IdxExp (String "value"))
@@ -233,6 +233,11 @@ callKernel (Imp.CmpSizeLe v key x) = do
 callKernel (Imp.GetSizeMax v size_class) = do
   v' <- compileVar v
   stm $ Assign v' $ kernelConstToExp $ Imp.SizeMaxConst size_class
+callKernel (Imp.GetBookkeeping v b) = do
+  v' <- compileVar v
+  stm . Assign v' . Var $ case b of
+    Imp.BookkeepingCounters -> "self.bookkeeping_counters"
+    Imp.BookkeepingLocks -> "self.bookkeeping_locks"
 callKernel (Imp.LaunchKernel safety name shared_memory args num_threadblocks workgroup_size) = do
   num_threadblocks' <- mapM (fmap asLong . compileExp) num_threadblocks
   workgroup_size' <- mapM compileBlockDim workgroup_size
@@ -285,12 +290,14 @@ launchKernel kernel_name safety kernel_dims threadblock_dims shared_memory args 
     processKernelArg (Imp.ValueKArg e bt) = toStorage bt <$> compileExp e
     processKernelArg (Imp.MemKArg v) = compileVar v
 
-writeOpenCLScalar :: WriteScalar Imp.OpenCL ()
+writeOpenCLScalar :: WriteScalar Imp.HostOp ()
 writeOpenCLScalar mem i bt "device" val = do
   let nparr =
         Call
           (Var "np.array")
-          [Arg val, ArgKeyword "dtype" $ Var $ compilePrimType bt]
+          [ Arg (toStorage bt val),
+            ArgKeyword "dtype" $ Var $ compilePrimType bt
+          ]
   stm $
     Exp $
       Call
@@ -304,7 +311,7 @@ writeOpenCLScalar mem i bt "device" val = do
 writeOpenCLScalar _ _ _ space _ =
   error $ "Cannot write to '" ++ space ++ "' memory space."
 
-readOpenCLScalar :: ReadScalar Imp.OpenCL ()
+readOpenCLScalar :: ReadScalar Imp.HostOp ()
 readOpenCLScalar mem i bt "device" = do
   val <- newVName "read_res"
   let val' = Var $ prettyString val
@@ -329,7 +336,7 @@ readOpenCLScalar mem i bt "device" = do
 readOpenCLScalar _ _ _ space =
   error $ "Cannot read from '" ++ space ++ "' memory space."
 
-allocateOpenCLBuffer :: Allocate Imp.OpenCL ()
+allocateOpenCLBuffer :: Allocate Imp.HostOp ()
 allocateOpenCLBuffer mem size "device" =
   stm $
     Assign mem $
@@ -337,7 +344,7 @@ allocateOpenCLBuffer mem size "device" =
 allocateOpenCLBuffer _ _ space =
   error $ "Cannot allocate in '" ++ space ++ "' space"
 
-packArrayOutput :: EntryOutput Imp.OpenCL ()
+packArrayOutput :: EntryOutput Imp.HostOp ()
 packArrayOutput mem "device" bt ept dims = do
   mem' <- compileVar mem
   dims' <- mapM compileDim dims
@@ -352,7 +359,7 @@ packArrayOutput mem "device" bt ept dims = do
 packArrayOutput _ sid _ _ _ =
   error $ "Cannot return array from " ++ sid ++ " space."
 
-unpackArrayInput :: EntryInput Imp.OpenCL ()
+unpackArrayInput :: EntryInput Imp.HostOp ()
 unpackArrayInput mem "device" t s dims e = do
   let type_is_ok =
         BinOp

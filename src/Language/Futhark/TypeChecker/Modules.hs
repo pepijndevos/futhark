@@ -3,6 +3,7 @@
 module Language.Futhark.TypeChecker.Modules
   ( matchMTys,
     newNamesForMTy,
+    hiddenSizeRefs,
     refineEnv,
     applyFunctor,
   )
@@ -15,7 +16,6 @@ import Data.Map.Strict qualified as M
 import Data.Maybe
 import Data.Ord
 import Data.Set qualified as S
-import Data.Tuple (swap)
 import Futhark.Util.Pretty
 import Language.Futhark
 import Language.Futhark.Semantic
@@ -25,85 +25,128 @@ import Language.Futhark.TypeChecker.Types
 import Language.Futhark.TypeChecker.Unify (doUnification)
 import Prelude hiding (abs, mod)
 
-substituteTypesInMod :: TypeSubs -> Mod -> Mod
-substituteTypesInMod substs (ModEnv e) =
-  ModEnv $ substituteTypesInEnv substs e
-substituteTypesInMod substs (ModFun (FunModType abs mod mty)) =
-  ModFun $ FunModType abs (substituteTypesInMod substs mod) (substituteTypesInMTy substs mty)
+-- The substitution functions below fail if the substitution would produce an
+-- existential size in a value's type outside of function parameters (#2120).
+-- Such a size is turned into a size parameter of the value (which is correct
+-- only for sizes in function parameters), and so would let the value be used at
+-- any size.
 
-substituteTypesInMTy :: TypeSubs -> MTy -> MTy
-substituteTypesInMTy substs (MTy abs mod) = MTy abs $ substituteTypesInMod substs mod
+substituteTypesInMod :: Loc -> TypeSubs -> Mod -> Either TypeError Mod
+substituteTypesInMod loc substs (ModEnv e) =
+  ModEnv <$> substituteTypesInEnv loc substs e
+substituteTypesInMod loc substs (ModFun (FunModType abs mod mty)) =
+  fmap ModFun $
+    FunModType abs
+      <$> substituteTypesInMod loc substs mod
+      <*> substituteTypesInMTy loc substs mty
 
-substituteTypesInEnv :: TypeSubs -> Env -> Env
-substituteTypesInEnv substs env =
-  env
-    { envVtable = M.map (snd . substituteTypesInBoundV substs) $ envVtable env,
-      envTypeTable = M.mapWithKey subT $ envTypeTable env,
-      envModTable = M.map (substituteTypesInMod substs) $ envModTable env
-    }
+substituteTypesInMTy :: Loc -> TypeSubs -> MTy -> Either TypeError MTy
+substituteTypesInMTy loc substs (MTy abs mod) =
+  MTy abs <$> substituteTypesInMod loc substs mod
+
+substituteTypesInEnv :: Loc -> TypeSubs -> Env -> Either TypeError Env
+substituteTypesInEnv loc substs env = do
+  vtable <- M.traverseWithKey (substituteTypesInBoundV loc substs) $ envVtable env
+  modtable <- traverse (substituteTypesInMod loc substs) $ envModTable env
+  pure $
+    env
+      { envVtable = vtable,
+        envTypeTable = M.mapWithKey subT $ envTypeTable env,
+        envModTable = modtable
+      }
   where
     subT name (TypeAbbr l _ _)
       | Just (Subst ps rt) <- substs name = TypeAbbr l ps rt
     subT _ (TypeAbbr l ps (RetType dims t)) =
       TypeAbbr l ps $ applySubst substs $ RetType dims t
 
--- Also returns names of new sizes arising from substituting a
--- size-lifted type at the outermost part of the type. This is a
--- somewhat rare case (see #2120). The right solution is to generally
--- fresh (or at least unique) names.
-substituteTypesInBoundV :: TypeSubs -> BoundV -> ([VName], BoundV)
-substituteTypesInBoundV substs (BoundV tps t) =
+substituteTypesInBoundV :: Loc -> TypeSubs -> VName -> BoundV -> Either TypeError BoundV
+substituteTypesInBoundV loc substs v (BoundV tps t) = do
   let RetType dims t' = applySubst substs $ RetType [] t
-   in (dims, BoundV (tps <> map (`TypeParamDim` mempty) dims) t')
+      (witnessed, _) = determineSizeWitnesses t'
+  when (any (`S.member` witnessed) dims) $ topLevelSize loc v
+  pure $ BoundV (tps <> map (`TypeParamDim` mempty) dims) t'
 
--- | All names defined anywhere in the 'Env', split into those in positive and
--- those in negative position (i.e. in parameters of parametric modules).
-allNamesInEnv :: Env -> (S.Set VName, S.Set VName)
+-- | All names defined in the 'Env', not counting those defined inside the
+-- types of parametric modules.
+allNamesInEnv :: Env -> S.Set VName
 allNamesInEnv (Env vtable ttable stable modtable _names) =
-  ( S.unions
-      [ M.keysSet vtable,
-        M.keysSet ttable,
-        M.keysSet stable,
-        M.keysSet modtable,
-        foldMap allNamesInVal (M.elems vtable),
-        foldMap allNamesInType (M.elems ttable)
-      ],
-    mempty
-  )
-    <> foldMap allNamesInMTy (M.elems stable)
-    <> foldMap allNamesInMod (M.elems modtable)
+  S.unions
+    [ M.keysSet vtable,
+      M.keysSet ttable,
+      M.keysSet stable,
+      M.keysSet modtable,
+      foldMap allNamesInVal vtable,
+      foldMap allNamesInType ttable,
+      foldMap allNamesInMTy stable,
+      foldMap allNamesInMod modtable
+    ]
   where
     allNamesInType (TypeAbbr _ ps _) = S.fromList $ map typeParamName ps
     allNamesInVal (BoundV ps _) = S.fromList $ map typeParamName ps
 
-allNamesInMod :: Mod -> (S.Set VName, S.Set VName)
+-- | As 'allNamesInEnv', but for 'Mod's.
+allNamesInMod :: Mod -> S.Set VName
 allNamesInMod (ModEnv env) = allNamesInEnv env
-allNamesInMod (ModFun (FunModType abs mod mty)) =
-  swap ((S.fromList (map qualLeaf $ M.keys abs), mempty) <> allNamesInMod mod)
-    <> allNamesInMTy mty
+allNamesInMod ModFun {} = mempty
 
-allNamesInMTy :: MTy -> (S.Set VName, S.Set VName)
+-- | As 'allNamesInEnv', but for 'MTy's.
+allNamesInMTy :: MTy -> S.Set VName
 allNamesInMTy (MTy abs mod) =
-  (S.fromList (map qualLeaf $ M.keys abs), mempty) <> allNamesInMod mod
+  S.fromList (map qualLeaf $ M.keys abs) <> allNamesInMod mod
 
--- | Create unique renames for the module type.  This is used for
--- e.g. generative functor application.  The returned substitution maps
--- references to what they resolve to: new names to old names, except in
--- negative position, where it maps old names to new names.
+-- | Each binding in the module, described by its specification, with the names
+-- its type uses in sizes, other than those it binds itself.
+sizeRefsInMod :: Mod -> [(Doc (), S.Set VName)]
+sizeRefsInMod (ModEnv env) = sizeRefsInEnv env
+sizeRefsInMod (ModFun (FunModType _ p_mod (MTy _ body_mod))) =
+  map (fmap (`S.difference` bound)) $ sizeRefsInMod p_mod <> sizeRefsInMod body_mod
+  where
+    bound = allNamesInMod p_mod <> allNamesInMod body_mod
+
+sizeRefsInEnv :: Env -> [(Doc (), S.Set VName)]
+sizeRefsInEnv env =
+  map valRefs (M.toList (envVtable env))
+    <> map typeRefs (M.toList (envTypeTable env))
+    <> concatMap sizeRefsInMod (M.elems (envModTable env))
+  where
+    valRefs (v, BoundV tps t) =
+      ( hsep ("val" : prettyName v : map pretty tps) <+> colon <+> align (pretty t),
+        fvVars (freeInType t) `S.difference` S.fromList (map typeParamName tps)
+      )
+    typeRefs (v, TypeAbbr l ps (RetType ext t)) =
+      ( hsep (("type" <> pretty l) : prettyName v : map pretty ps) <+> equals <+> align (pretty t),
+        fvVars (freeInType t)
+          `S.difference` S.fromList (map typeParamName ps <> ext)
+      )
+
+-- | The sizes in the types of a module that refer to names that cannot be
+-- referred to through the given environment or the module itself, each with the
+-- specification of a binding whose type refers to it. If this list is nonempty,
+-- then it implies a corresponding module type cannot be expressed (and so this
+-- module should be rejected).
+hiddenSizeRefs :: Env -> Mod -> [(Doc (), VName)]
+hiddenSizeRefs outer mod =
+  [ (spec, x)
+  | (spec, refs) <- sizeRefsInMod mod,
+    x <- S.toList $ refs `S.difference` visible,
+    baseTag x > maxIntrinsicTag
+  ]
+  where
+    visible = allNamesInEnv outer <> allNamesInMod mod
+
+-- | Create unique renames for the module type. This is used for e.g. generative
+-- functor application. The returned substitution maps new names to old names.
+-- Names defined inside the type of a parametric module are not renamed.
 newNamesForMTy :: MTy -> TypeM (MTy, M.Map VName VName)
 newNamesForMTy orig_mty = do
-  let (pos, neg) = allNamesInMTy orig_mty
-  pairs <- forM (S.toList $ pos <> neg) $ \v -> do
+  pairs <- forM (S.toList $ allNamesInMTy orig_mty) $ \v -> do
     v' <- newName v
     pure (v, v')
   let substs = M.fromList pairs
-      resolve (v, v')
-        | v `S.member` neg = (v, v')
-        | otherwise = (v', v)
-      resolve_substs = M.fromList $ map resolve pairs
       new_mty = substituteInMTy substs orig_mty
   addTySet $ mtyAbs new_mty
-  pure (new_mty, resolve_substs)
+  pure (new_mty, M.fromList [(v', v) | (v, v') <- pairs])
   where
     substituteInMTy :: M.Map VName VName -> MTy -> MTy
     substituteInMTy substs (MTy mty_abs mty_mod) =
@@ -177,8 +220,8 @@ newNamesForMTy orig_mty = do
           Record $ fmap substituteInType ts
         substituteInScalarType (Sum ts) =
           Sum $ (fmap . fmap) substituteInType ts
-        substituteInScalarType (Arrow als v d1 t1 (RetType dims t2)) =
-          Arrow als v d1 (substituteInType t1) $ RetType dims $ substituteInType t2
+        substituteInScalarType (Arrow als v d1 t1 t2) =
+          Arrow als v d1 (substituteInType t1) $ substituteInRetType t2
 
         substituteInRetType :: RetTypeBase Size o -> RetTypeBase Size o
         substituteInRetType (RetType ext t) =
@@ -210,39 +253,41 @@ envTypeAbbrs env =
   envTypeTable env
     <> (mconcat . map modTypeAbbrs . M.elems . envModTable) env
 
--- | Refine the given type name in the given env.
---
--- XXX: we do not check whether this results in a meaningful module type. In
--- particular, we may refine a nonlifted type to contain a function or
--- existentially quantified sizes. However, it is still not possible to
--- construct a module that matches such malformed module types, so this is not a
--- soundness issue, merely an ergonomic issue.
+-- | Refine the given type name in the given env, with a type of the given
+-- liftedness.
 refineEnv ::
   SrcLoc ->
   TySet ->
   Env ->
   QualName Name ->
   [TypeParam] ->
+  Liftedness ->
   StructRetType ->
   TypeM (QualName VName, TySet, Env)
-refineEnv loc tset env tname ps t
+refineEnv loc tset env tname ps t_l t
   | Just (tname', TypeAbbr _ cur_ps (RetType _ (Scalar (TypeVar _ (QualName qs v) _)))) <-
       findTypeDef tname (ModEnv env),
-    QualName (qualQuals tname') v `M.member` tset =
+    Just abs_l <- M.lookup (QualName (qualQuals tname') v) tset =
       if paramsMatch cur_ps ps
-        then
-          pure
-            ( tname',
-              QualName qs v `M.delete` tset,
-              substituteTypesInEnv
-                ( flip M.lookup $
-                    M.fromList
-                      [ (qualLeaf tname', Subst cur_ps t),
-                        (v, Subst ps t)
-                      ]
-                )
-                env
-            )
+        then do
+          let t_l' = if null (retDims t) then t_l else max SizeLifted t_l
+          when (t_l' > abs_l) $
+            typeError loc mempty . withIndexLink "refine-liftedness" $
+              "Cannot refine"
+                <+> liftednessMsg abs_l
+                <+> dquotes (pretty tname)
+                <+> "with"
+                <+> liftednessMsg t_l'
+                <+> dquotes (pretty t)
+                <> "."
+          let substs =
+                flip M.lookup $
+                  M.fromList
+                    [ (qualLeaf tname', Subst cur_ps t),
+                      (v, Subst ps t)
+                    ]
+          env' <- badOnLeft $ substituteTypesInEnv (locOf loc) substs env
+          pure (tname', QualName qs v `M.delete` tset, env')
         else
           typeError loc mempty $
             "Cannot refine a type having"
@@ -253,6 +298,9 @@ refineEnv loc tset env tname ps t
   | otherwise =
       typeError loc mempty $ dquotes (pretty tname) <+> "is not an abstract type in the module type."
   where
+    liftednessMsg Unlifted = "a non-lifted type"
+    liftednessMsg SizeLifted = "a size-lifted type"
+    liftednessMsg Lifted = "a lifted type"
     tpMsg [] = "no type parameters"
     tpMsg xs = "type parameters" <+> hsep (map pretty xs)
 
@@ -289,12 +337,7 @@ resolveAbsTypes ::
   TySet ->
   Loc ->
   Either TypeError (M.Map VName (QualName VName, TypeBinding))
-resolveAbsTypes mod_abs mod sig_abs loc = do
-  let abs_mapping =
-        M.fromList $
-          zip
-            (map (fmap baseName . fst) $ M.toList mod_abs)
-            (M.toList mod_abs)
+resolveAbsTypes mod_abs mod sig_abs loc =
   fmap M.fromList . forM (M.toList sig_abs) $ \(name, name_l) ->
     case findTypeDef (fmap baseName name) mod of
       Just (name', TypeAbbr mod_l ps t)
@@ -310,8 +353,6 @@ resolveAbsTypes mod_abs mod sig_abs loc = do
               (map qualLeaf $ M.keys mod_abs)
               name
               (mod_l, ps, t)
-        | Just (abs_name, _) <- M.lookup (fmap baseName name) abs_mapping ->
-            pure (qualLeaf name, (abs_name, TypeAbbr name_l ps t))
         | otherwise ->
             pure (qualLeaf name, (name', TypeAbbr name_l ps t))
       _ ->
@@ -495,25 +536,32 @@ matchMTys orig_mty orig_mty_sig =
     matchMods abs_subst_to_type quals (ModEnv mod) (ModEnv sig) loc =
       matchEnvs abs_subst_to_type quals mod sig loc
     matchMods
-      old_abs_subst_to_type
+      abs_subst_to_type
       quals
       (ModFun (FunModType mod_abs mod_pmod mod_mod))
       (ModFun (FunModType sig_abs sig_pmod sig_mod))
       loc = do
-        -- We need to use different substitutions when matching
-        -- parameter and body signatures - this is because the
-        -- concrete parameter must be *at least as* general as the
-        -- ascripted parameter, while the concrete body must be *at
-        -- most as* general as the ascripted body.
-        abs_substs <- resolveAbsTypes mod_abs mod_pmod sig_abs loc
-        p_abs_substs <- resolveAbsTypes sig_abs sig_pmod mod_abs loc
-        let abs_subst_to_type =
-              old_abs_subst_to_type <> M.map (substFromAbbr . snd) abs_substs
-            p_abs_subst_to_type =
-              old_abs_subst_to_type <> M.map (substFromAbbr . snd) p_abs_substs
-            abs_name_substs = M.map (qualLeaf . fst) abs_substs
-        pmod_substs <- matchMods p_abs_subst_to_type quals sig_pmod mod_pmod loc
-        mod_substs <- matchMTys' abs_subst_to_type quals mod_mod sig_mod loc
+        -- The parameter is matched contravariantly, meaning the signature
+        -- parameter must match the concrete one. This solves the abstract types
+        -- of the concrete parameter in terms of the signature parameter (the
+        -- latter being rigid), giving a realisation that we then apply to the
+        -- concrete body, so the body can be matched covariantly with everything
+        -- expressed in the names of the signature parameter. The
+        -- 'abs_subst_to_type' substitution maps abstract types of enclosing
+        -- module types to their concrete definitions, and is applied to the
+        -- signature parameter so that it uses the same type names as the
+        -- concrete parameter.
+        sig_pmod' <-
+          substituteTypesInMod loc (`M.lookup` abs_subst_to_type) sig_pmod
+        p_real <-
+          M.map (substFromAbbr . snd)
+            <$> resolveAbsTypes sig_abs sig_pmod' mod_abs loc
+        pmod_substs <- matchMods p_real quals sig_pmod' mod_pmod loc
+        mod_mod' <- substituteTypesInMTy loc (`M.lookup` p_real) mod_mod
+        mod_substs <- matchMTys' abs_subst_to_type quals mod_mod' sig_mod loc
+        -- Name mapping from the signature parameter to the concrete one.
+        abs_name_substs <-
+          M.map (qualLeaf . fst) <$> resolveAbsTypes mod_abs mod_pmod sig_abs loc
         pure $
           -- Avoid including substitutions that refer to abstract types, as this
           -- results in circular substitutions (#2407).
@@ -548,11 +596,8 @@ matchMTys orig_mty orig_mty_sig =
       -- abstract types first.
       val_substs <- fmap M.fromList $
         forM (M.toList $ envVtable sig) $ \(name, spec_bv) -> do
-          let (spec_dims, spec_bv') =
-                substituteTypesInBoundV (`M.lookup` abs_subst_to_type) spec_bv
-              (spec_witnesses, _) = determineSizeWitnesses $ boundValType spec_bv'
-          -- The hacky check for #2120.
-          when (any (`S.member` spec_witnesses) spec_dims) $ topLevelSize loc name
+          spec_bv' <-
+            substituteTypesInBoundV loc (`M.lookup` abs_subst_to_type) name spec_bv
           case findBinding envVtable Term (baseName name) env of
             Just (name', bv) -> matchVal loc quals name spec_bv' name' bv
             _ -> missingVal loc (baseName name)
@@ -671,6 +716,6 @@ applyFunctor applyloc (FunModType p_abs p_mod body_mty) a_mty = do
         Just abbr -> Just $ substFromAbbr abbr
         _ -> Just $ ExpSubst $ sizeFromName (qualName v) mempty
       type_subst = M.mapMaybe isSub p_subst
-      body_mty' = substituteTypesInMTy (`M.lookup` type_subst) body_mty
+  body_mty' <- badOnLeft $ substituteTypesInMTy applyloc (`M.lookup` type_subst) body_mty
   (body_mty'', body_subst) <- newNamesForMTy body_mty'
   pure (body_mty'', p_subst, body_subst)

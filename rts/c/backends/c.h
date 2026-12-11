@@ -41,6 +41,8 @@ struct futhark_context {
   lock_t lock;
   char *error;
   lock_t error_lock;
+  lock_t mem_lock; // Protects the memory usage statistics.
+  lock_t log_lock; // Protect logging stream.
   FILE *log;
   struct constants *constants;
   struct free_list free_list;

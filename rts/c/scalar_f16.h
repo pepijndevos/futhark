@@ -55,13 +55,13 @@ SCALAR_FUN_ATTR f16 uitofp_i16_f16(uint16_t x) { return (f16) x; }
 SCALAR_FUN_ATTR f16 uitofp_i32_f16(uint32_t x) { return (f16) x; }
 SCALAR_FUN_ATTR f16 uitofp_i64_f16(uint64_t x) { return (f16) x; }
 SCALAR_FUN_ATTR int8_t fptosi_f16_i8(f16 x) { return fptosi_f32_i8((float) x); }
-SCALAR_FUN_ATTR int16_t fptosi_f16_i16(f16 x) { return (int16_t) x; }
-SCALAR_FUN_ATTR int32_t fptosi_f16_i32(f16 x) { return (int32_t) x; }
-SCALAR_FUN_ATTR int64_t fptosi_f16_i64(f16 x) { return (int64_t) x; }
+SCALAR_FUN_ATTR int16_t fptosi_f16_i16(f16 x) { return fptosi_f32_i16((float) x); }
+SCALAR_FUN_ATTR int32_t fptosi_f16_i32(f16 x) { return fptosi_f32_i32((float) x); }
+SCALAR_FUN_ATTR int64_t fptosi_f16_i64(f16 x) { return fptosi_f32_i64((float) x); }
 SCALAR_FUN_ATTR uint8_t fptoui_f16_i8(f16 x) { return fptoui_f32_i8((float) x); }
-SCALAR_FUN_ATTR uint16_t fptoui_f16_i16(f16 x) { return (uint16_t) x; }
-SCALAR_FUN_ATTR uint32_t fptoui_f16_i32(f16 x) { return (uint32_t) x; }
-SCALAR_FUN_ATTR uint64_t fptoui_f16_i64(f16 x) { return (uint64_t) x; }
+SCALAR_FUN_ATTR uint16_t fptoui_f16_i16(f16 x) { return fptoui_f32_i16((float) x); }
+SCALAR_FUN_ATTR uint32_t fptoui_f16_i32(f16 x) { return fptoui_f32_i32((float) x); }
+SCALAR_FUN_ATTR uint64_t fptoui_f16_i64(f16 x) { return fptoui_f32_i64((float) x); }
 SCALAR_FUN_ATTR bool ftob_f16_bool(f16 x) { return x != (f16)0; }
 SCALAR_FUN_ATTR f16 btof_bool_f16(bool x) { return x ? 1 : 0; }
 
@@ -93,8 +93,8 @@ SCALAR_FUN_ATTR f16 fpow16(f16 x, f16 y) { return pow(x, y); }
 #elif defined(ISPC)
 
 SCALAR_FUN_ATTR f16 fabs16(f16 x) { return abs(x); }
-SCALAR_FUN_ATTR f16 fmax16(f16 x, f16 y) { return futrts_isnan16(x) ? y : futrts_isnan16(y) ? x : max(x, y); }
-SCALAR_FUN_ATTR f16 fmin16(f16 x, f16 y) { return futrts_isnan16(x) ? y : futrts_isnan16(y) ? x : min(x, y); }
+SCALAR_FUN_ATTR f16 fmax16(f16 x, f16 y) { return (f16)fmax32((float)x, (float)y); }
+SCALAR_FUN_ATTR f16 fmin16(f16 x, f16 y) { return (f16)fmin32((float)x, (float)y); }
 SCALAR_FUN_ATTR f16 fpow16(f16 x, f16 y) { return pow(x, y); }
 
 #else // Assuming CUDA or HIP.
@@ -147,9 +147,17 @@ SCALAR_FUN_ATTR f16 futrts_gamma16(f16 x) { return tgamma(x); }
 SCALAR_FUN_ATTR f16 futrts_lgamma16(f16 x) { return lgamma(x); }
 SCALAR_FUN_ATTR f16 futrts_erf16(f16 x) { return erf(x); }
 SCALAR_FUN_ATTR f16 futrts_erfc16(f16 x) { return erfc(x); }
-SCALAR_FUN_ATTR f16 fmod16(f16 x, f16 y) { return fmod(x, y); }
+#ifdef FUTHARK_METAL
+// In the Metal Shading Language, fmod() on half precision gives NaN
+// for an infinite divisor.  The single-precision one is correct, and
+// its result is exact and can always be represented in half precision.
+SCALAR_FUN_ATTR f16 frem16(f16 x, f16 y) { return (f16)fmod((float)x, (float)y); }
+#else
+SCALAR_FUN_ATTR f16 frem16(f16 x, f16 y) { return fmod(x, y); }
+#endif
 SCALAR_FUN_ATTR f16 futrts_round16(f16 x) { return rint(x); }
 SCALAR_FUN_ATTR f16 futrts_floor16(f16 x) { return floor(x); }
+SCALAR_FUN_ATTR f16 futrts_trunc16(f16 x) { return trunc(x); }
 SCALAR_FUN_ATTR f16 futrts_ceil16(f16 x) { return ceil(x); }
 SCALAR_FUN_ATTR f16 futrts_nextafter16(f16 x, f16 y) { return nextafter(x, y); }
 SCALAR_FUN_ATTR f16 futrts_lerp16(f16 v0, f16 v1, f16 t) { return mix(v0, v1, t); }
@@ -228,9 +236,12 @@ SCALAR_FUN_ATTR f16 futrts_lgamma16(f16 x) {
 SCALAR_FUN_ATTR f16 futrts_cbrt16(f16 x) { return (f16)futrts_cbrt32((float)x); }
 SCALAR_FUN_ATTR f16 futrts_erf16(f16 x) { return (f16)futrts_erf32((float)x); }
 SCALAR_FUN_ATTR f16 futrts_erfc16(f16 x) { return (f16)futrts_erfc32((float)x); }
-SCALAR_FUN_ATTR f16 fmod16(f16 x, f16 y) { return x - y * (float16)trunc((float) (x/y)); }
+SCALAR_FUN_ATTR f16 frem16(f16 x, f16 y) {
+  return futrts_isinf16(y) && futrts_isfinite16(x) ? x : x - y * (float16)trunc((float) (x/y));
+}
 SCALAR_FUN_ATTR f16 futrts_round16(f16 x) { return (float16)round((float)x); }
 SCALAR_FUN_ATTR f16 futrts_floor16(f16 x) { return (float16)floor((float)x); }
+SCALAR_FUN_ATTR f16 futrts_trunc16(f16 x) { return (float16)trunc((float)x); }
 SCALAR_FUN_ATTR f16 futrts_ceil16(f16 x) { return (float16)ceil((float)x); }
 SCALAR_FUN_ATTR f16 futrts_nextafter16(f16 x, f16 y) { return (float16)futrts_nextafter32((float)x, (float) y); }
 SCALAR_FUN_ATTR f16 futrts_lerp16(f16 v0, f16 v1, f16 t) { return v0 + (v1 - v0) * t; }
@@ -274,9 +285,10 @@ SCALAR_FUN_ATTR f16 futrts_gamma16(f16 x) { return tgammaf(x); }
 SCALAR_FUN_ATTR f16 futrts_lgamma16(f16 x) { return lgammaf(x); }
 SCALAR_FUN_ATTR f16 futrts_erf16(f16 x) { return erff(x); }
 SCALAR_FUN_ATTR f16 futrts_erfc16(f16 x) { return erfcf(x); }
-SCALAR_FUN_ATTR f16 fmod16(f16 x, f16 y) { return fmodf(x, y); }
+SCALAR_FUN_ATTR f16 frem16(f16 x, f16 y) { return fmodf(x, y); }
 SCALAR_FUN_ATTR f16 futrts_round16(f16 x) { return rintf(x); }
 SCALAR_FUN_ATTR f16 futrts_floor16(f16 x) { return hfloor(x); }
+SCALAR_FUN_ATTR f16 futrts_trunc16(f16 x) { return htrunc(x); }
 SCALAR_FUN_ATTR f16 futrts_ceil16(f16 x) { return hceil(x); }
 SCALAR_FUN_ATTR f16 futrts_nextafter16(f16 x, f16 y) { return __ushort_as_half(halfbitsnextafter(__half_as_ushort(x), __half_as_ushort(y))); }
 SCALAR_FUN_ATTR f16 futrts_lerp16(f16 v0, f16 v1, f16 t) { return v0 + (v1 - v0) * t; }
@@ -287,15 +299,20 @@ SCALAR_FUN_ATTR f16 futrts_fma16(f16 a, f16 b, f16 c) { return fmaf(a, b, c); }
 
 #endif
 
+SCALAR_FUN_ATTR f16 fmod16(f16 x, f16 y) {
+  f16 r = frem16(x, y);
+  float rf = (float)r, yf = (float)y;
+  return rf == 0 ? futrts_copysign16((f16)0.0f, y) : ((rf < 0) != (yf < 0) ? r + y : r);
+}
+
 // The CUDA __half type cannot be put in unions for some reason, so we
 // use bespoke conversion functions instead.
 #ifdef __CUDA_ARCH__
 SCALAR_FUN_ATTR int16_t fptobits_f16_i16(f16 x) { return __half_as_ushort(x); }
 SCALAR_FUN_ATTR f16 bitstofp_i16_f16(int16_t x) { return __ushort_as_half(x); }
 #elif defined(ISPC)
-SCALAR_FUN_ATTR int16_t fptobits_f16_i16(f16 x) { varying int16_t y = *((varying int16_t * uniform)&x); return y;
-}
-SCALAR_FUN_ATTR f16 bitstofp_i16_f16(int16_t x) { varying f16 y = *((varying f16 * uniform)&x); return y; }
+SCALAR_FUN_ATTR int16_t fptobits_f16_i16(f16 x) { return intbits(x); }
+SCALAR_FUN_ATTR f16 bitstofp_i16_f16(int16_t x) { return float16bits(x); }
 #else
 SCALAR_FUN_ATTR int16_t fptobits_f16_i16(f16 x) {
   union {
@@ -364,6 +381,7 @@ SCALAR_FUN_ATTR f16 futrts_erfc16(f16 x) { return futrts_erfc32(x); }
 SCALAR_FUN_ATTR f16 fmod16(f16 x, f16 y) { return fmod32(x, y); }
 SCALAR_FUN_ATTR f16 futrts_round16(f16 x) { return futrts_round32(x); }
 SCALAR_FUN_ATTR f16 futrts_floor16(f16 x) { return futrts_floor32(x); }
+SCALAR_FUN_ATTR f16 futrts_trunc16(f16 x) { return futrts_trunc32(x); }
 SCALAR_FUN_ATTR f16 futrts_ceil16(f16 x) { return futrts_ceil32(x); }
 SCALAR_FUN_ATTR f16 futrts_nextafter16(f16 x, f16 y) { return halfbits2float(halfbitsnextafter(float2halfbits(x), float2halfbits(y))); }
 SCALAR_FUN_ATTR f16 futrts_lerp16(f16 v0, f16 v1, f16 t) { return futrts_lerp32(v0, v1, t); }
@@ -392,11 +410,16 @@ SCALAR_FUN_ATTR f16 bitstofp_i16_f16(int16_t x) {
 #else
 SCALAR_FUN_ATTR int16_t fptobits_f16_i16(f16 x) { return (int16_t)float2halfbits(x); }
 SCALAR_FUN_ATTR f16 bitstofp_i16_f16(int16_t x) { return halfbits2float((uint16_t)x); }
-SCALAR_FUN_ATTR f16 fsignum16(f16 x) { return futrts_isnan16(x) ? x : (x > 0 ? 1 : 0) - (x < 0 ? 1 : 0); }
 
 #endif
 
 #endif
+
+SCALAR_FUN_ATTR f16 fsignum16(f16 x) {
+  f16 zero = (f16)0.0f;
+  return futrts_isnan16(x) ? x
+    : (f16)(float)((cmplt16(zero, x) ? 1 : 0) - (cmplt16(x, zero) ? 1 : 0));
+}
 
 SCALAR_FUN_ATTR float fpconv_f16_f16(f16 x) { return x; }
 SCALAR_FUN_ATTR float fpconv_f16_f32(f16 x) { return x; }
@@ -404,8 +427,27 @@ SCALAR_FUN_ATTR f16 fpconv_f32_f16(float x) { return (f16) x; }
 
 #ifdef FUTHARK_F64_ENABLED
 SCALAR_FUN_ATTR double fpconv_f16_f64(f16 x) { return (double) x; }
+#if defined(ISPC) || defined(EMULATE_F16)
+// Where there is no direct conversion from double to half precision, we
+// convert via single precision.  Rounding twice can round the wrong way at a
+// half-precision midpoint, so the first rounding is to odd (towards zero, then
+// setting the lowest bit if inexact).  As single precision has more than two
+// bits more than half precision, rounding the result again is then correct.
+SCALAR_FUN_ATTR float fpconv_f64_f32_odd(double x) {
+  float y = (float) x;
+  if ((double) y == x || x != x) {
+    return y;
+  }
+  bool away = x > 0 ? (double) y > x : (double) y < x;
+  return bitstofp_i32_f32((fptobits_f32_i32(y) - (away ? 1 : 0)) | 1);
+}
+#endif
 #if defined(ISPC)
-SCALAR_FUN_ATTR f16 fpconv_f64_f16(double x) { return (f16) ((float)x); }
+SCALAR_FUN_ATTR f16 fpconv_f64_f16(double x) { return (f16) fpconv_f64_f32_odd(x); }
+#elif defined(EMULATE_F16)
+SCALAR_FUN_ATTR f16 fpconv_f64_f16(double x) {
+  return bitstofp_i16_f16(fptobits_f16_i16(fpconv_f64_f32_odd(x)));
+}
 #else
 SCALAR_FUN_ATTR f16 fpconv_f64_f16(double x) { return (f16) x; }
 #endif

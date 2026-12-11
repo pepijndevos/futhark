@@ -12,6 +12,7 @@ where
 
 import Control.Exception.Base qualified as Exc
 import Control.Monad
+import Control.Monad.Identity
 import Control.Monad.Reader
 import Control.Monad.State.Strict
 import Data.Function ((&))
@@ -257,7 +258,7 @@ shortCircuitSegOp lvlOK lutab pat pat_certs (SegHist lvl space _ kernel_body his
           case M.lookup p_mem $ successCoals acc of
             Just entry ->
               -- Update this entry with an optdep for the memory block of hist_dest
-              let entry' = entry {optdeps = M.insert p p_mem $ optdeps entry}
+              let entry' = entry {optdeps = M.insert hist_dest dest_mem $ optdeps entry}
                in acc
                     { successCoals = M.insert p_mem entry' $ successCoals acc,
                       activeCoals = M.insert dest_mem entry $ activeCoals acc
@@ -539,11 +540,11 @@ makeSegMapCoals lvlOK lvl td_env kernel_body pat_certs (active, inhb) (PatElem p
   | Just (MemBlock tp return_shp return_mem _) <-
       getScopeMemInfo return_name $ scope td_env <> scopeOf (bodyStms kernel_body),
     lvlOK lvl,
-    MemMem pat_space <- runReader (lookupMemInfo pat_mem) $ removeScopeAliases $ scope td_env,
+    MemMem pat_space <- memInfo (scope td_env) pat_mem,
     MemMem return_space <-
-      scope td_env <> scopeOf (bodyStms kernel_body) <> scopeOfSegSpace space
-        & removeScopeAliases
-        & runReader (lookupMemInfo return_mem),
+      memInfo
+        (scope td_env <> scopeOf (bodyStms kernel_body) <> scopeOfSegSpace space)
+        return_mem,
     pat_space == return_space =
       case M.lookup pat_mem active of
         Nothing ->
@@ -1325,8 +1326,12 @@ filterSafetyCond2and5 act_coal inhb_coal scals_env td_env pes =
                in -- It is not safe to short circuit if some other pattern
                   -- element is aliased to this one, as this indicates the
                   -- two pattern elements reference the same physical
-                  -- value somehow.
+                  -- value somehow.  Nor is it safe if the destination is
+                  -- itself bound by the pattern (e.g. the existential memory
+                  -- of a 'Match' or 'Loop'), as then it is not in scope where
+                  -- @b@ is created, although it is in @scope td_env@.
                   if any ((`nameIn` aliasesOf patel) . patElemName) pes
+                    || x_mem `elem` map patElemName pes
                     then failed
                     else case M.lookup b vtab of
                       Nothing ->
@@ -1475,14 +1480,17 @@ genSSPointInfoSeqMem _ _ _ _ _ _ =
 --
 --  1. The 'SegMap' has only one return/pattern value, which is a 'Returns'.
 --
---  2. The 'KernelBody' contains an 'Index' statement that is indexing an array using
---  only the values from the 'SegSpace'.
+--  2. The 'KernelBody' contains an 'Index' statement that is indexing an array
+--  with exactly the indices of the 'SegSpace', in order.
 --
 --  3. The array being indexed is last-used in that statement, is free in the
 --  'SegMap', is consumed or has been recently allocated (specifically, it should
 --  not be a non-consumed argument to the enclosing function), has elements with
 --  the same bit-size as the pattern elements, and has the exact same 'LMAD' as
 --  the pattern of the 'SegMap' statement.
+--
+--  4. The memory of the array is accessed only as in 2, so each thread reads
+--  only the element that it overwrites.
 --
 -- There can be multiple candidate arrays, but the current implementation will
 -- always just try the first one.
@@ -1506,12 +1514,10 @@ genSSPointInfoSegOp
         mapMaybe getPotentialMapShortCircuit $ stmsToList $ bodyStms kernel_body =
         Just [(MapCoal, id, dst, dst_mem, dst_ixf, src, src_mem, src_ixf, src_pt, shp, certs)]
     where
-      iterators = map fst $ unSegSpace space
       frees = freeIn kernel_body
 
       getPotentialMapShortCircuit (Let (Pat [PatElem x _]) _ (BasicOp (Index src slc)))
-        | Just inds <- sliceIndices slc,
-          L.sort inds == L.sort (map Var iterators),
+        | isOwnElement space slc,
           Just last_uses <- M.lookup x lutab,
           src `nameIn` last_uses,
           Just memblock@(MemBlock src_pt _ src_mem src_ixf) <-
@@ -1522,12 +1528,37 @@ genSSPointInfoSegOp
           -- include non-consumed memory blocks from the enclosing function.
           src_mem `M.member` alloc td_env,
           src `nameIn` frees,
+          onlyElementwise scopetab space src src_mem kernel_body,
           src_ixf == dst_ixf,
           primBitSize src_pt == primBitSize dst_pt =
             Just (src, memblock)
       getPotentialMapShortCircuit _ = Nothing
 genSSPointInfoSegOp _ _ _ _ _ _ =
   Nothing
+
+-- | Does this slice index the thread's own element?
+isOwnElement :: SegSpace -> Slice SubExp -> Bool
+isOwnElement space slc =
+  sliceIndices slc == Just (map (Var . fst) (unSegSpace space))
+
+-- | Is this memory accessed only through the thread's own element of this
+-- array?
+onlyElementwise ::
+  (Coalesceable rep inner) =>
+  ScopeTab rep ->
+  SegSpace ->
+  VName ->
+  VName ->
+  KernelBody (Aliases rep) ->
+  Bool
+onlyElementwise scopetab space src src_mem = all ok . bodyStms
+  where
+    ok (Let _ _ (BasicOp (Index v slc)))
+      | v == src = isOwnElement space slc
+    ok stm = not $ any inSrcMem $ namesToList $ freeIn stm
+
+    inSrcMem v =
+      maybe False ((== src_mem) . memName) (getScopeMemInfo v scopetab)
 
 genSSPointInfoMemOp ::
   GenSSPoint rep (inner (Aliases rep)) ->
@@ -1665,11 +1696,15 @@ isFParamMem td_env m =
     Just FParamName {} -> True
     _ -> False
 
+-- | The memory information of a name, which must be in scope.
+memInfo :: (Coalesceable rep inner) => ScopeTab rep -> VName -> MemInfo SubExp NoMode MemBind
+memInfo scope v = runIdentity $ runWithoutAliases (lookupMemInfo v) scope
+
 -- | The space of a memory block, if it is in scope.
 memSpace :: (Coalesceable rep inner) => TopdownEnv rep -> VName -> Maybe Space
 memSpace td_env m
   | Just (MemMem space) <-
-      nameInfoToMemInfo <$> M.lookup m (removeScopeAliases (scope td_env)) =
+      nameInfoToMemInfo . removeNameInfoAliases <$> M.lookup m (scope td_env) =
       Just space
   | otherwise = Nothing
 

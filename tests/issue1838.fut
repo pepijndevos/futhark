@@ -1,5 +1,6 @@
 -- ==
--- structure gpu-mem { /If/True/SegMap 1 /If/True/SegRed 1 /If/False/SegMap 1 }
+-- tags { no_webgpu }
+-- structure gpu-mem { /Loop/WithAcc/SegScan 1 /SegMap 2 /WithAcc/SegMap 1 }
 
 entry main [n] (xs: [n]i64) =
   tabulate n

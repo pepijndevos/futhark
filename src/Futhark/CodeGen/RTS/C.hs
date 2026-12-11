@@ -6,6 +6,7 @@ module Futhark.CodeGen.RTS.C
     contextH,
     contextPrototypesH,
     copyH,
+    parCopyH,
     freeListH,
     eventListH,
     gpuH,
@@ -27,8 +28,10 @@ module Futhark.CodeGen.RTS.C
     backendsOpenclH,
     backendsCudaH,
     backendsHipH,
+    backendsMetalH,
     backendsCH,
     backendsMulticoreH,
+    backendsWebGPUH,
   )
 where
 
@@ -166,6 +169,11 @@ backendsHipH :: T.Text
 backendsHipH = $(embedStringFile "rts/c/backends/hip.h")
 {-# NOINLINE backendsHipH #-}
 
+-- | @rts/c/backends/metal.h@
+backendsMetalH :: T.Text
+backendsMetalH = $(embedStringFile "rts/c/backends/metal.h")
+{-# NOINLINE backendsMetalH #-}
+
 -- | @rts/c/backends/c.h@
 backendsCH :: T.Text
 backendsCH = $(embedStringFile "rts/c/backends/c.h")
@@ -176,7 +184,17 @@ backendsMulticoreH :: T.Text
 backendsMulticoreH = $(embedStringFile "rts/c/backends/multicore.h")
 {-# NOINLINE backendsMulticoreH #-}
 
+-- | @rts/c/backends/webgpu.h@
+backendsWebGPUH :: T.Text
+backendsWebGPUH = $(embedStringFile "rts/c/backends/webgpu.h")
+{-# NOINLINE backendsWebGPUH #-}
+
 -- | @rts/c/copy.h@
 copyH :: T.Text
 copyH = $(embedStringFile "rts/c/copy.h")
 {-# NOINLINE copyH #-}
+
+-- | @rts/c/par_copy.h@
+parCopyH :: T.Text
+parCopyH = $(embedStringFile "rts/c/par_copy.h")
+{-# NOINLINE parCopyH #-}

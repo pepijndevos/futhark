@@ -365,20 +365,21 @@ compileBuiltinFun (fname, func@(Function _ outputs inputs _ _))
 -- | Handle logging an error message in ISPC.
 handleError :: ErrorMsg Exp -> String -> ISPCCompilerM ()
 handleError msg stacktrace = do
-  -- Get format sting
-  (formatstr, formatargs) <- GC.errorMsgString msg
-  let formatstr' = "Error: " <> formatstr <> "\n\nBacktrace:\n%s"
   -- Get args types and names for shim
   let arg_types = errorMsgArgTypes msg
   arg_names <- mapM (newVName . const "arg") arg_types
   let params = zipWith (\ty name -> [C.cparam|$ty:(GC.primTypeToCType ty) $id:name|]) arg_types arg_names
   let params_uni = zipWith (\ty name -> [C.cparam|$tyqual:uniform $ty:(GC.primTypeToCType ty) $id:name|]) arg_types arg_names
+  -- Get format string. The shim formats its own parameters, so the
+  -- error values are replaced by references to them.
+  (formatstr, formatargs) <-
+    GC.errorMsgString $ shimMsg msg $ zip arg_names arg_types
+  let formatstr' = "Error: " <> formatstr <> "\n\nBacktrace:\n%s"
   -- Make shim
-  let formatargs' = mapArgNames msg formatargs arg_names
   shim <- MC.multicoreDef "assert_shim" $ \s -> do
     pure
       [C.cedecl|void $id:s(struct futhark_context* ctx, $params:params) {
-          set_error(ctx, msgprintf($string:formatstr', $args:formatargs', $string:stacktrace));
+          set_error(ctx, msgprintf($string:formatstr', $args:formatargs, $string:stacktrace));
       }|]
   ispcDecl
     [C.cedecl|extern "C" $tyqual:unmasked void $id:shim($tyqual:uniform struct futhark_context* $tyqual:uniform, $params:params_uni);|]
@@ -400,13 +401,11 @@ handleError msg stacktrace = do
 
     getErrorValExps (ErrorMsg m) = mapM compileExp $ mapMaybe getErrorVal m
 
-    mapArgNames' (x : xs) (y : ys) (t : ts)
-      | isJust $ getErrorVal x = [C.cexp|$id:t|] : mapArgNames' xs ys ts
-      | otherwise = y : mapArgNames' xs ys (t : ts)
-    mapArgNames' _ ys [] = ys
-    mapArgNames' _ _ _ = []
+    shimMsg (ErrorMsg parts) = ErrorMsg . shimParts parts
 
-    mapArgNames (ErrorMsg parts) = mapArgNames' parts
+    shimParts (ErrorVal _ _ : ps) ((v, t) : vs) = ErrorVal t (LeafExp v t) : shimParts ps vs
+    shimParts (p : ps) vs = p : shimParts ps vs
+    shimParts [] _ = []
 
 -- | Is this a space whose memory blocks we can address directly from ISPC
 -- code, and for which 'readHostMem'/'writeHostMem' know the layout?
@@ -470,6 +469,9 @@ compileExp (UnOpExp Complement {} x) = do
 compileExp (UnOpExp (Neg Bool) x) = do
   x' <- compileExp x
   pure [C.cexp|!$exp:x'|]
+compileExp (UnOpExp (Neg (IntType t)) x) = do
+  x' <- compileExp x
+  pure [C.cexp|($ty:(intTypeToCType t))$id:(prettyString (Sub t OverflowWrap))(0, $exp:x')|]
 compileExp (UnOpExp Neg {} x) = do
   x' <- compileExp x
   pure [C.cexp|-$exp:x'|]
@@ -705,6 +707,12 @@ compileCode (Assert e msg (loc, locs)) = do
   GC.stm [C.cstm|if (!$exp:e') { $items:err }|]
   where
     stacktrace = T.unpack $ prettyStacktrace 0 $ map locText $ loc : locs
+compileCode OnFailure {} =
+  -- ISPC does not allow the goto.
+  error "compileCode: OnFailure in ISPC kernel."
+compileCode (SetScalar dest e) = do
+  e' <- compileExp e
+  GC.stm [C.cstm|$id:dest = $exp:e';|]
 compileCode code =
   GC.compileCode code
 
@@ -788,6 +796,20 @@ compileGetStructVals struct a b = concat <$> zipWithM field a b
                      $id:name.size = 0;
                      $id:name.references = NULL;|]
 
+-- | Is this kernel code better compiled as C than as ISPC? This is the case
+-- when we have complicated failure handling or nested parallelism, as ISPC
+-- cannot effectively handle that.
+unsuitableForISPC :: MCCode -> Bool
+unsuitableForISPC OnFailure {} = True
+unsuitableForISPC (Op SegOp {}) = True
+unsuitableForISPC (x :>>: y) = unsuitableForISPC x || unsuitableForISPC y
+unsuitableForISPC (If _ x y) = unsuitableForISPC x || unsuitableForISPC y
+unsuitableForISPC (For _ _ x) = unsuitableForISPC x
+unsuitableForISPC (While _ x) = unsuitableForISPC x
+unsuitableForISPC (Op (ForEach _ _ _ body)) = unsuitableForISPC body
+unsuitableForISPC (Op (ForEachActive _ body)) = unsuitableForISPC body
+unsuitableForISPC _ = False
+
 -- | Can the given code produce an error? If so, we can't use foreach
 -- loops, since they don't allow for early-outs in error handling.
 mayProduceError :: MCCode -> Bool
@@ -797,7 +819,7 @@ mayProduceError (For _ _ x) = mayProduceError x
 mayProduceError (While _ x) = mayProduceError x
 mayProduceError (Op (ForEachActive _ body)) = mayProduceError body
 mayProduceError (Op (ForEach _ _ _ body)) = mayProduceError body
-mayProduceError (Op SegOp {}) = True
+mayProduceError (OnFailure x y) = mayProduceError x || mayProduceError y
 mayProduceError Allocate {} = True
 mayProduceError Assert {} = True
 mayProduceError SetMem {} = True
@@ -805,101 +827,22 @@ mayProduceError Free {} = True
 mayProduceError Call {} = True
 mayProduceError _ = False
 
--- Generate a segop function for top_level and potentially nested SegOp code
 compileOp :: GC.OpCompiler Multicore ISPCState
-compileOp (SegOp name params seq_task par_task retvals (SchedulerInfo e sched)) = do
-  let (ParallelTask seq_code) = seq_task
-  free_ctypes <- mapM MC.paramToCType params
-  retval_ctypes <- mapM MC.paramToCType retvals
-  let free_args = map paramName params
-      retval_args = map paramName retvals
-      free = zip free_args free_ctypes
-      retval = zip retval_args retval_ctypes
-
-  e' <- compileExp e
-
-  let lexical = lexicalMemoryUsageMC OpaqueKernels $ Function Nothing [] params mempty seq_code
-
-  fstruct <-
-    MC.prepareTaskStruct sharedDef "task" free_args free_ctypes retval_args retval_ctypes
-
-  fpar_task <- MC.generateParLoopFn lexical (name <> "_task") seq_code fstruct free retval
-  MC.addTimingFields fpar_task
-
-  let ftask_name = fstruct <> "_task"
-
-  to_c <- GC.collect $ do
-    GC.decl [C.cdecl|struct scheduler_segop $id:ftask_name;|]
-    GC.stm [C.cstm|$id:ftask_name.args = args;|]
-    GC.stm [C.cstm|$id:ftask_name.top_level_fn = $id:fpar_task;|]
-    GC.stm [C.cstm|$id:ftask_name.name = $string:(nameToString fpar_task);|]
-    GC.stm [C.cstm|$id:ftask_name.iterations = iterations;|]
-    -- Create the timing fields for the task
-    GC.stm [C.cstm|$id:ftask_name.task_time = &ctx->program->$id:(MC.functionTiming fpar_task);|]
-    GC.stm [C.cstm|$id:ftask_name.task_iter = &ctx->program->$id:(MC.functionIterations fpar_task);|]
-
-    case sched of
-      Dynamic -> GC.stm [C.cstm|$id:ftask_name.sched = DYNAMIC;|]
-      Static -> GC.stm [C.cstm|$id:ftask_name.sched = STATIC;|]
-
-    -- Generate the nested segop function if available
-    case par_task of
-      Just (ParallelTask nested_code) -> do
-        let lexical_nested = lexicalMemoryUsageMC OpaqueKernels $ Function Nothing [] params mempty nested_code
-        fnpar_task <-
-          MC.generateParLoopFn
-            lexical_nested
-            (name <> "_nested_task")
-            nested_code
-            fstruct
-            free
-            retval
-        GC.stm [C.cstm|$id:ftask_name.nested_fn = $id:fnpar_task;|]
-      Nothing ->
-        GC.stm [C.cstm|$id:ftask_name.nested_fn=NULL;|]
-
-    GC.stm [C.cstm|return scheduler_prepare_task(&ctx->scheduler, &$id:ftask_name);|]
-
-  schedn <- MC.multicoreDef "schedule_shim" $ \s ->
-    pure
-      [C.cedecl|int $id:s(struct futhark_context* ctx, void* args, typename int64_t iterations) {
-        $items:to_c
-    }|]
-
-  ispcDecl
-    [C.cedecl|extern "C" $tyqual:unmasked $tyqual:uniform int $id:schedn
-                        (struct futhark_context $tyqual:uniform * $tyqual:uniform ctx,
-                        struct $id:fstruct $tyqual:uniform * $tyqual:uniform args,
-                        $tyqual:uniform int iterations);|]
-
-  aos_name <- newVName "aos"
-  GC.items
-    [C.citems|
-    $escstm:("#if defined(ISPC)")
-    $tyqual:uniform struct $id:fstruct $id:aos_name[programCount];
-    $id:aos_name[programIndex] = $id:(fstruct <> "_");
-    $escstm:("foreach_active (i)")
-    {
-      if (err == 0) {
-        err = $id:schedn(ctx, &$id:aos_name[i], extract($exp:e', i));
-      }
-    }
-    if (err != 0) {
-      $escstm:("unmasked { return err; }")
-    }
-    $escstm:("#else")
-    err = $id:schedn(ctx, &$id:(fstruct <> "_"), $exp:e');
-    if (err != 0) {
-      goto cleanup;
-    }
-    $escstm:("#endif")|]
+compileOp (SegOp name params seq_task par_task retvals sched) =
+  -- Kernels containing a SegOp are compiled as C, so this is in C code.
+  MC.compileSegOp OpaqueKernels name params seq_task par_task retvals sched
+compileOp (ISPCKernel body free)
+  | unsuitableForISPC body =
+      local (\env -> env {GC.envOperations = MC.operations}) $
+        MC.compileOp $
+          ISPCKernel body free
 compileOp (ISPCKernel body free) = do
   free_ctypes <- mapM MC.paramToCType free
   let free_args = map paramName free
 
   let lexical = lexicalMemoryUsageMC OpaqueKernels $ Function Nothing [] free mempty body
   -- Generate ISPC kernel
-  fstruct <- MC.prepareTaskStruct sharedDef "param_struct" free_args free_ctypes [] []
+  (fstruct, _) <- MC.prepareTaskStruct sharedDef "param_struct" free_args free_ctypes [] []
   let fstruct' = fstruct <> "_"
 
   ispcShim <- ispcDef "loop_ispc" $ \s -> do
@@ -909,7 +852,9 @@ compileOp (ISPCKernel body free) = do
           GC.collect $ do
             GC.decl [C.cdecl|$tyqual:uniform struct futhark_context * $tyqual:uniform ctx = $id:fstruct'->ctx;|]
             GC.items =<< compileGetStructVals fstruct free_args free_ctypes
-            body' <- GC.collect $ compileCode body
+            body' <- GC.collect $ do
+              compileCode body
+              GC.items =<< GC.errorLabel
             mapM_ GC.item decl_cached
             mapM_ GC.item =<< GC.declAllocatedMem
 
@@ -960,11 +905,12 @@ compileOp (ISPCKernel body free) = do
         }|]
 
   -- Generate C code to call into ISPC kernel
+  failure <- GC.failureJump
   GC.items
     [C.citems|
     err = $id:ispcShim(start, end, & $id:fstruct');
     if (err != 0) {
-      goto cleanup;
+      $stm:failure
     }|]
 compileOp (ForEach i from bound body) = do
   from' <- compileExp from
@@ -1004,7 +950,14 @@ compileOp (ExtractLane dest (ValueExp v) _) =
 compileOp (ExtractLane dest tar lane) = do
   tar' <- compileExp tar
   lane' <- compileExp lane
-  GC.stm [C.cstm|$id:dest = extract($exp:tar', $exp:lane');|]
+  GC.stm $ case primExpType tar of
+    -- ISPC does not support extract on f16.
+    FloatType Float16 ->
+      [C.cstm|$id:dest = ($ty:f16)extract((float)$exp:tar', $exp:lane');|]
+    _ ->
+      [C.cstm|$id:dest = extract($exp:tar', $exp:lane');|]
+  where
+    f16 = GC.primTypeToCType $ FloatType Float16
 compileOp (Atomic space aop) =
   MC.atomicOps space aop $ \ty arr -> do
     cached <- isJust <$> GC.cacheMem arr
@@ -1087,18 +1040,13 @@ findDeps (For idx bound x) = do
     free = freeIn bound
 findDeps (While cond x) = do
   local (<> freeIn cond) $ findDeps x
-findDeps (Op (SegOp _ free _ _ retvals _)) =
-  mapM_
-    ( \x ->
-        addDeps (paramName x) $
-          namesFromList $
-            map paramName free
-    )
-    retvals
 findDeps (Op (ForEach _ _ _ body)) =
   findDeps body
 findDeps (Op (ForEachActive _ body)) =
   findDeps body
+findDeps (OnFailure body handler) = do
+  findDeps body
+  findDeps handler
 findDeps (SetScalar name e) =
   addDeps name $ freeIn e
 findDeps (Call tars _ args) =
@@ -1128,24 +1076,32 @@ depsFixedPoint deps =
     deps' = M.map grow deps
 
 -- | Find roots of variance. These are memory blocks declared in
--- the current scope as well as loop indices of foreach loops.
-findVarying :: MCCode -> [VName]
-findVarying (x :>>: y) = findVarying x ++ findVarying y
-findVarying (If _ x y) = findVarying x ++ findVarying y
-findVarying (For _ _ x) = findVarying x
-findVarying (While _ x) = findVarying x
-findVarying (Op (ForEachActive _ body)) = findVarying body
-findVarying (Op (ForEach idx _ _ body)) = idx : findVarying body
-findVarying (DeclareMem mem _) = [mem]
-findVarying _ = []
+-- the current scope and loop indices of foreach loops. Scalars that
+-- are declared but have no dependencies recorded (because they are never
+-- assigned, or assigned in a way 'findDeps' does not track) are declared
+-- varying, so they are roots too. So is anything a lane is extracted
+-- from, even if it is assigned only uniform values: an accumulator updated
+-- in a foreach loop holds a different value in each program instance.
+findVarying :: Dependencies -> MCCode -> [VName]
+findVarying deps (x :>>: y) = findVarying deps x ++ findVarying deps y
+findVarying deps (If _ x y) = findVarying deps x ++ findVarying deps y
+findVarying deps (For _ _ x) = findVarying deps x
+findVarying deps (While _ x) = findVarying deps x
+findVarying deps (Op (ForEachActive _ body)) = findVarying deps body
+findVarying deps (OnFailure body handler) = findVarying deps body ++ findVarying deps handler
+findVarying deps (Op (ForEach idx _ _ body)) = idx : findVarying deps body
+findVarying _ (DeclareMem mem _) = [mem]
+findVarying _ (Op (ExtractLane _ tar _)) = namesToList $ freeIn tar
+findVarying deps (DeclareScalar name _ _) = [name | name `M.notMember` deps]
+findVarying _ _ = []
 
 -- | Analyze variability in a body of code and run an action with
 -- info about that variability in the compiler state.
 analyzeVariability :: MCCode -> ISPCCompilerM a -> ISPCCompilerM a
 analyzeVariability code m = do
-  let roots = findVarying code
   let deps = depsFixedPoint $ execVariabilityM $ findDeps code
-  let safelist = M.filter (\b -> all (`notNameIn` b) roots) deps
+      roots = findVarying deps code
+  let safelist = M.filterWithKey (\v b -> v `notElem` roots && all (`notNameIn` b) roots) deps
   let safe = namesFromList $ M.keys safelist
   pre_state <- GC.getUserState
   GC.modifyUserState (\s -> s {sUniform = safe})

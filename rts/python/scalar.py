@@ -42,14 +42,6 @@ def unsigned(x):
         return np.uint64(x)
 
 
-def shlN(x, y):
-    return x << y
-
-
-def ashrN(x, y):
-    return x >> y
-
-
 # Python is so slow that we just make all the unsafe operations safe,
 # always.
 
@@ -99,18 +91,25 @@ def umodN(x, y):
         return signed(unsigned(x) % unsigned(y))
 
 
+def squot_sremN(x, y):
+    q, r = x // y, x % y
+    if r != 0 and (r < 0) != (x < 0):
+        q, r = q + intlit(type(x), 1), r - y
+    return q, r
+
+
 def squotN(x, y):
     if y == 0:
         return intlit(type(x), 0)
     else:
-        return np.floor_divide(np.abs(x), np.abs(y)) * np.sign(x) * np.sign(y)
+        return squot_sremN(x, y)[0]
 
 
 def sremN(x, y):
     if y == 0:
         return intlit(type(x), 0)
     else:
-        return np.remainder(np.abs(x), np.abs(y)) * np.sign(x)
+        return squot_sremN(x, y)[1]
 
 
 def sminN(x, y):
@@ -129,16 +128,22 @@ def umaxN(x, y):
     return signed(max(unsigned(x), unsigned(y)))
 
 
+# np.fmin and np.fmax do not order -0 below 0 for all types.
 def fminN(x, y):
+    if x == 0 and y == 0:
+        return x if np.signbit(x) else y
     return np.fmin(x, y)
 
 
 def fmaxN(x, y):
+    if x == 0 and y == 0:
+        return y if np.signbit(x) else x
     return np.fmax(x, y)
 
 
 def powN(x, y):
-    return x**y
+    # The exponent is interpreted as unsigned.
+    return signed(unsigned(x) ** unsigned(y))
 
 
 def fpowN(x, y):
@@ -161,20 +166,55 @@ def ultN(x, y):
     return unsigned(x) < unsigned(y)
 
 
+# Shift amounts are masked to the bit width.
+
+
+def shl8(x, y):
+    return x << (y & 7)
+
+
+def shl16(x, y):
+    return x << (y & 15)
+
+
+def shl32(x, y):
+    return x << (y & 31)
+
+
+def shl64(x, y):
+    return x << (y & 63)
+
+
+def ashr8(x, y):
+    return x >> (y & 7)
+
+
+def ashr16(x, y):
+    return x >> (y & 15)
+
+
+def ashr32(x, y):
+    return x >> (y & 31)
+
+
+def ashr64(x, y):
+    return x >> (y & 63)
+
+
 def lshr8(x, y):
-    return np.int8(np.uint8(x) >> np.uint8(y))
+    return np.int8(np.uint8(x) >> np.uint8(y & 7))
 
 
 def lshr16(x, y):
-    return np.int16(np.uint16(x) >> np.uint16(y))
+    return np.int16(np.uint16(x) >> np.uint16(y & 15))
 
 
 def lshr32(x, y):
-    return np.int32(np.uint32(x) >> np.uint32(y))
+    return np.int32(np.uint32(x) >> np.uint32(y & 31))
 
 
 def lshr64(x, y):
-    return np.int64(np.uint64(x) >> np.uint64(y))
+    return np.int64(np.uint64(x) >> np.uint64(y & 63))
 
 
 def sext_T_i8(x):
@@ -314,13 +354,12 @@ squot_safe8 = squot_safe16 = squot_safe32 = squot_safe64 = squotN
 srem8 = srem16 = srem32 = srem64 = sremN
 srem_safe8 = srem_safe16 = srem_safe32 = srem_safe64 = sremN
 
-shl8 = shl16 = shl32 = shl64 = shlN
-ashr8 = ashr16 = ashr32 = ashr64 = ashrN
 smax8 = smax16 = smax32 = smax64 = smaxN
 smin8 = smin16 = smin32 = smin64 = sminN
 umax8 = umax16 = umax32 = umax64 = umaxN
 umin8 = umin16 = umin32 = umin64 = uminN
-pow8 = pow16 = pow32 = pow64 = powN
+spow8 = spow16 = spow32 = spow64 = powN
+upow8 = upow16 = upow32 = upow64 = powN
 fpow16 = fpow32 = fpow64 = fpowN
 fmax16 = fmax32 = fmax64 = fmaxN
 fmin16 = fmin32 = fmin64 = fminN
@@ -376,10 +415,14 @@ def ssignum(x):
 
 
 def usignum(x):
-    if x < 0:
-        return ssignum(-x)
-    else:
-        return ssignum(x)
+    return abs(np.sign(x))
+
+
+def sitofp_T_f16(x):
+    return np.float16(x)
+
+
+sitofp_i8_f16 = sitofp_i16_f16 = sitofp_i32_f16 = sitofp_i64_f16 = sitofp_T_f16
 
 
 def sitofp_T_f32(x):
@@ -394,6 +437,13 @@ def sitofp_T_f64(x):
 
 
 sitofp_i8_f64 = sitofp_i16_f64 = sitofp_i32_f64 = sitofp_i64_f64 = sitofp_T_f64
+
+
+def uitofp_T_f16(x):
+    return np.float16(unsigned(x))
+
+
+uitofp_i8_f16 = uitofp_i16_f16 = uitofp_i32_f16 = uitofp_i64_f16 = uitofp_T_f16
 
 
 def uitofp_T_f32(x):
@@ -454,7 +504,7 @@ def fptoui_T_i8(x):
     if np.isnan(x) or x < 0 or x >= (1 << 8):
         return np.int8(0)
     else:
-        return np.int8(np.trunc(x))
+        return np.uint8(np.trunc(x)).astype(np.int8)
 
 
 fptoui_f16_i8 = fptoui_f32_i8 = fptoui_f64_i8 = fptoui_T_i8
@@ -464,7 +514,7 @@ def fptoui_T_i16(x):
     if np.isnan(x) or x < 0 or x >= (1 << 16):
         return np.int16(0)
     else:
-        return np.int16(np.trunc(x))
+        return np.uint16(np.trunc(x)).astype(np.int16)
 
 
 fptoui_f16_i16 = fptoui_f32_i16 = fptoui_f64_i16 = fptoui_T_i16
@@ -474,7 +524,7 @@ def fptoui_T_i32(x):
     if np.isnan(x) or x < 0 or x >= (1 << 32):
         return np.int32(0)
     else:
-        return np.int32(np.trunc(x))
+        return np.uint32(np.trunc(x)).astype(np.int32)
 
 
 fptoui_f16_i32 = fptoui_f32_i32 = fptoui_f64_i32 = fptoui_T_i32
@@ -484,7 +534,7 @@ def fptoui_T_i64(x):
     if np.isnan(x) or x < 0 or x >= (1 << 64):
         return np.int64(0)
     else:
-        return np.int64(np.trunc(x))
+        return np.uint64(np.trunc(x)).astype(np.int64)
 
 
 fptoui_f16_i64 = fptoui_f32_i64 = fptoui_f64_i64 = fptoui_T_i64
@@ -700,12 +750,28 @@ def futhark_hypot64(x, y):
     return np.hypot(x, y)
 
 
+def c_tgamma(x):
+    try:
+        return math.gamma(x)
+    except ValueError:
+        return math.copysign(math.inf, x) if x == 0 else math.nan
+    except OverflowError:
+        return math.copysign(math.inf, x)
+
+
+def c_lgamma(x):
+    try:
+        return math.lgamma(x)
+    except (ValueError, OverflowError):
+        return math.inf
+
+
 def futhark_gamma64(x):
-    return np.float64(math.gamma(x))
+    return np.float64(c_tgamma(x))
 
 
 def futhark_lgamma64(x):
-    return np.float64(math.lgamma(x))
+    return np.float64(c_lgamma(x))
 
 
 def futhark_erf64(x):
@@ -726,6 +792,10 @@ def futhark_ceil64(x):
 
 def futhark_floor64(x):
     return np.floor(x)
+
+
+def futhark_trunc64(x):
+    return np.trunc(x)
 
 
 def futhark_nextafter64(x, y):
@@ -865,11 +935,11 @@ def futhark_hypot32(x, y):
 
 
 def futhark_gamma32(x):
-    return np.float32(math.gamma(x))
+    return np.float32(c_tgamma(x))
 
 
 def futhark_lgamma32(x):
-    return np.float32(math.lgamma(x))
+    return np.float32(c_lgamma(x))
 
 
 def futhark_erf32(x):
@@ -890,6 +960,10 @@ def futhark_ceil32(x):
 
 def futhark_floor32(x):
     return np.floor(x)
+
+
+def futhark_trunc32(x):
+    return np.trunc(x)
 
 
 def futhark_nextafter32(x, y):
@@ -1029,11 +1103,11 @@ def futhark_hypot16(x, y):
 
 
 def futhark_gamma16(x):
-    return np.float16(math.gamma(x))
+    return np.float16(c_tgamma(x))
 
 
 def futhark_lgamma16(x):
-    return np.float16(math.lgamma(x))
+    return np.float16(c_lgamma(x))
 
 
 def futhark_erf16(x):
@@ -1054,6 +1128,10 @@ def futhark_ceil16(x):
 
 def futhark_floor16(x):
     return np.floor(x)
+
+
+def futhark_trunc16(x):
+    return np.trunc(x)
 
 
 def futhark_nextafter16(x, y):

@@ -444,24 +444,12 @@ graphStm stm = do
           graphInefficientReturn [] e
           one bs `reuses` arr
     BasicOp (FlatIndex arr s) -> do
-      -- Migrating a FlatIndex leads to a memory allocation error.
-      --
-      -- TODO: Fix FlatIndex memory allocation error.
-      --
-      -- Can be replaced with 'graphHostOnly e' to disable migration.
-      -- A fix can be verified by enabling tests/migration/reuse2_flatindex.fut
       graphInefficientReturn (flatSliceDims s) e
       one bs `reuses` arr
     BasicOp (FlatUpdate arr _ _) -> do
       graphInefficientReturn [] e
       one bs `reuses` arr
     BasicOp (Scratch _ s) ->
-      -- Migrating a Scratch leads to a memory allocation error.
-      --
-      -- TODO: Fix Scratch memory allocation error.
-      --
-      -- Can be replaced with 'graphHostOnly e' to disable migration.
-      -- A fix can be verified by enabling tests/migration/reuse4_scratch.fut
       graphInefficientReturn s e
     BasicOp (Reshape arr s) -> do
       graphInefficientReturn (shapeDims $ newShape s) e
@@ -514,8 +502,6 @@ graphStm stm = do
     WithAcc inputs f ->
       graphWithAcc bs inputs f
     Op GPUBody {} ->
-      -- A GPUBody can be migrated into a parent GPUBody by replacing it with
-      -- its body statements and binding its return values inside 'ArrayLit's.
       tellGPUBody
     Op _ ->
       graphHostOnly e
@@ -606,7 +592,7 @@ graphMatch :: [Binding] -> [SubExp] -> [Case (Body GPU)] -> Body GPU -> Grapher 
 graphMatch bs ses cases defbody = do
   body_host_only <-
     incForkDepthFor $
-      any bodyHostOnly
+      any bodyPinnedToHost
         <$> mapM (captureBodyStats . graphBody) (defbody : map caseBody cases)
 
   let branch_results = results defbody : map (results . caseBody) cases
@@ -698,7 +684,7 @@ graphLoop (b : bs) params lform body = do
   -- ensuring that it will be available to the host. The migration status
   -- of the condition is what determines whether the loop may be migrated
   -- as a whole or not. See 'shouldMoveStm'.
-  let may_migrate = not (bodyHostOnly stats) && may_copy_results
+  let may_migrate = not (bodyPinnedToHost stats) && may_copy_results
   unless may_migrate $ case lform of
     ForLoop _ _ (Var n) -> connectToSink (nameToId n)
     WhileLoop n
@@ -723,7 +709,7 @@ graphLoop (b : bs) params lform body = do
   -- corresponding variables bound by the statement must be treated as
   -- sources.
   g' <- getGraph
-  let (dbs, rbc) = foldl' (deviceBindings g') (IS.empty, MG.none) srcs
+  let dbs = fst $ foldl' (deviceBindings g') (IS.empty, MG.none) srcs
   modifySources $ second (IS.toList dbs <>)
 
   -- Connect operands to sinks if they can reach a sink within the loop.
@@ -732,7 +718,7 @@ graphLoop (b : bs) params lform body = do
   -- This means a read can be delayed through a loop but not into it if
   -- that would increase the number of reads done by any given iteration.
   let ops = IS.filter (`MG.member` g) (bodyOperands stats)
-  foldM_ connectOperand rbc (IS.elems ops)
+  mapM_ connectOperand (IS.elems ops)
 
   -- It might be beneficial to move the whole loop to device, to avoid
   -- reading the (initial) loop condition value. This must be balanced
@@ -832,32 +818,29 @@ graphLoop (b : bs) params lform body = do
           IS.insert i rb
       | otherwise =
           rb
-    connectOperand ::
-      ReachableBindingsCache ->
-      Id ->
-      Grapher ReachableBindingsCache
-    connectOperand cache op = do
+    -- The bindings reachable from each operand are needed separately, so each
+    -- operand is searched with its own cache (see 'MG.reduce').
+    connectOperand :: Id -> Grapher ()
+    connectOperand op = do
       g <- getGraph
       case MG.lookup op g of
-        Nothing -> pure cache
+        Nothing -> pure ()
         Just v ->
           case vertexEdges v of
-            ToSink -> pure cache
-            ToNodes es Nothing -> connectOp g cache op es
-            ToNodes _ (Just nx) -> connectOp g cache op nx
+            ToSink -> pure ()
+            ToNodes es Nothing -> connectOp g op es
+            ToNodes _ (Just nx) -> connectOp g op nx
       where
         connectOp ::
           Graph ->
-          ReachableBindingsCache ->
           Id -> -- operand id
           IdSet -> -- its edges
-          Grapher ReachableBindingsCache
-        connectOp g rbc i es = do
-          let (res, nx, rbc') = findBindings g (IS.empty, [], rbc) (IS.elems es)
+          Grapher ()
+        connectOp g i es = do
+          let (res, nx, _) = findBindings g (IS.empty, [], MG.none) (IS.elems es)
           case res of
             FoundSink -> connectToSink i
             Produced rb -> modifyGraph $ MG.adjust (updateEdges nx rb) i
-          pure rbc'
         updateEdges ::
           NonExhausted ->
           ReachableBindings ->
@@ -949,12 +932,7 @@ graphAcc i types op delayed = do
   let lambda = fromMaybe (Lambda [] [] (Body () SQ.empty [])) op
   let m = graphBody (lambdaBody lambda)
   let stats = R.runReader (evalStateT (captureBodyStats m) st) env
-  -- We treat GPUBody kernels as host-only to not bother rewriting them inside
-  -- operators and to simplify the analysis. They are unlikely to occur anyway.
-  --
-  -- NOTE: Performance may degrade if a GPUBody is replaced with its contents
-  --       but the containing operator is used on host.
-  let host_only = bodyHostOnly stats || bodyHasGPUBody stats
+  let host_only = bodyPinnedToHost stats
 
   -- op operands are read from arrays and written back so if any of the operands
   -- are scalar then a read can be avoided by moving the UpdateAcc usages to
@@ -1316,6 +1294,11 @@ data Meta = Meta
 
 -- | Ids for all variables used as an operand.
 type Operands = IdSet
+
+-- | Whether a statement with this body must stay on host as a whole. A body
+-- containing a GPUBody kernel does, as kernels cannot be nested.
+bodyPinnedToHost :: BodyStats -> Bool
+bodyPinnedToHost stats = bodyHostOnly stats || bodyHasGPUBody stats
 
 -- | Statistics on the statements within a body and their dependencies.
 data BodyStats = BodyStats

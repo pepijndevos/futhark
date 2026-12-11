@@ -1,6 +1,7 @@
 -- More stuff that can go wrong with a larger tiling prelude, but
 -- still just 1D tiling.
 -- ==
+-- tags { no_webgpu }
 -- no_ispc compiled random input { [2000]f32 [2000]f32 } auto output
 -- structure gpu { SegMap/Loop/SegMap 2 }
 
@@ -26,5 +27,5 @@ def find_nearest_point [k] (pts: [k]point) (pt: point) : i32 =
 def main [n] (xs: [n]f32) (ys: [n]f32) =
   let points = zip xs ys
   let cluster_centres = take 10 points
-  in #[sequential_inner]
+  in #[flattening(only_outer)]
      map (find_nearest_point cluster_centres) points

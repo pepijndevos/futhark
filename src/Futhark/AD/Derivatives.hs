@@ -3,6 +3,7 @@ module Futhark.AD.Derivatives
   ( pdBuiltin,
     pdBinOp,
     pdUnOp,
+    piecewiseConstant,
   )
 where
 
@@ -20,6 +21,13 @@ fConst ft x = ValueExp $ FloatValue $ floatValue ft x
 
 untyped2 :: (TPrimExp t v, TPrimExp t v) -> (PrimExp v, PrimExp v)
 untyped2 = bimap untyped untyped
+
+-- | Conversions from floats to integers are piecewise constant, so their
+-- derivative is zero.
+piecewiseConstant :: ConvOp -> Bool
+piecewiseConstant FPToSI {} = True
+piecewiseConstant FPToUI {} = True
+piecewiseConstant _ = False
 
 -- | @pdUnOp op x@ computes the partial derivatives of @op@
 -- with respect to @x@.
@@ -69,7 +77,11 @@ pdBinOp :: BinOp -> PrimExp VName -> PrimExp VName -> (PrimExp VName, PrimExp VN
 pdBinOp (Add it _) _ _ = (iConst it 1, iConst it 1)
 pdBinOp (Sub it _) _ _ = (iConst it 1, iConst it (-1))
 pdBinOp (Mul _ _) x y = (y, x)
-pdBinOp (Pow it) a b =
+pdBinOp (SPow it) a b =
+  intBinOp derivs derivs derivs derivs it a b
+  where
+    derivs x y = ((x `pow` (y - 1)) * y, 0) -- FIXME (wrt y)
+pdBinOp (UPow it) a b =
   intBinOp derivs derivs derivs derivs it a b
   where
     derivs x y = ((x `pow` (y - 1)) * y, 0) -- FIXME (wrt y)
@@ -115,11 +127,11 @@ pdBinOp (SMin it) a b =
     derivs x y = (fromBoolExp (x .<=. y), fromBoolExp (x .>. y))
 --
 pdBinOp (Shl it) a b =
-  pdBinOp (Mul it OverflowWrap) a $ BinOpExp (Pow it) (iConst it 2) b
+  pdBinOp (Mul it OverflowWrap) a $ shiftFactor it b
 pdBinOp (LShr it) a b =
-  pdBinOp (UDiv it Unsafe) a $ BinOpExp (Pow it) (iConst it 2) b
+  pdBinOp (UDiv it Unsafe) a $ shiftFactor it b
 pdBinOp (AShr it) a b =
-  pdBinOp (SDiv it Unsafe) a $ BinOpExp (Pow it) (iConst it 2) b
+  pdBinOp (SDiv it Unsafe) a $ shiftFactor it b
 pdBinOp (And it) _a _b = (iConst it 0, iConst it 0) -- FIXME
 pdBinOp (Or it) _a _b = (iConst it 0, iConst it 0) -- FIXME
 pdBinOp (Xor it) _a _b = (iConst it 0, iConst it 0) -- FIXME
@@ -176,7 +188,7 @@ pdBuiltin "cbrt32" [x] =
 pdBuiltin "cbrt64" [x] =
   Just [untyped $ 1 / (3 * cbrt64 (isF64 x) * cbrt64 (isF64 x))]
   where
-    cbrt64 a = isF64 $ FunExp "cbrt64" [untyped a] $ FloatType Float32
+    cbrt64 a = isF64 $ FunExp "cbrt64" [untyped a] $ FloatType Float64
 pdBuiltin "log16" [x] =
   Just [untyped $ 1 / isF16 x]
 pdBuiltin "log32" [x] =
@@ -296,47 +308,47 @@ pdBuiltin "atan16" [x] =
 pdBuiltin "atan32" [x] =
   Just [untyped $ 1 / (1 + isF32 x * isF32 x)]
 pdBuiltin "atan64" [x] =
-  Just [untyped $ 1 / (pi * (1 + isF64 x * isF64 x))]
+  Just [untyped $ 1 / (1 + isF64 x * isF64 x)]
 pdBuiltin "atanpi16" [x] =
   Just [untyped $ 1 / (pi * (1 + isF16 x * isF16 x))]
 pdBuiltin "atanpi32" [x] =
   Just [untyped $ 1 / (pi * (1 + isF32 x * isF32 x))]
 pdBuiltin "atanpi64" [x] =
-  Just [untyped $ 1 / (1 + isF64 x * isF64 x)]
+  Just [untyped $ 1 / (pi * (1 + isF64 x * isF64 x))]
 pdBuiltin "atanh16" [x] =
-  Just [untyped $ cosh (isF16 x) * cosh (isF16 x)]
+  Just [untyped $ 1 / (1 - isF16 x * isF16 x)]
 pdBuiltin "atanh32" [x] =
-  Just [untyped $ cosh (isF32 x) * cosh (isF32 x)]
+  Just [untyped $ 1 / (1 - isF32 x * isF32 x)]
 pdBuiltin "atanh64" [x] =
-  Just [untyped $ cosh (isF64 x) * cosh (isF64 x)]
+  Just [untyped $ 1 / (1 - isF64 x * isF64 x)]
 pdBuiltin "atan2_16" [x, y] =
   Just
-    [ untyped $ -isF16 y / (isF16 x * isF16 x + isF16 y * isF16 y),
+    [ untyped $ isF16 y / (isF16 x * isF16 x + isF16 y * isF16 y),
       untyped $ -isF16 x / (isF16 x * isF16 x + isF16 y * isF16 y)
     ]
 pdBuiltin "atan2_32" [x, y] =
   Just
-    [ untyped $ -isF32 y / (isF32 x * isF32 x + isF32 y * isF32 y),
+    [ untyped $ isF32 y / (isF32 x * isF32 x + isF32 y * isF32 y),
       untyped $ -isF32 x / (isF32 x * isF32 x + isF32 y * isF32 y)
     ]
 pdBuiltin "atan2_64" [x, y] =
   Just
-    [ untyped $ -isF64 y / (isF64 x * isF64 x + isF64 y * isF64 y),
+    [ untyped $ isF64 y / (isF64 x * isF64 x + isF64 y * isF64 y),
       untyped $ -isF64 x / (isF64 x * isF64 x + isF64 y * isF64 y)
     ]
 pdBuiltin "atan2pi_16" [x, y] =
   Just
-    [ untyped $ -isF16 y / (pi * (isF16 x * isF16 x + isF16 y * isF16 y)),
+    [ untyped $ isF16 y / (pi * (isF16 x * isF16 x + isF16 y * isF16 y)),
       untyped $ -isF16 x / (pi * (isF16 x * isF16 x + isF16 y * isF16 y))
     ]
 pdBuiltin "atan2pi_32" [x, y] =
   Just
-    [ untyped $ -isF32 y / (pi * (isF32 x * isF32 x + isF32 y * isF32 y)),
+    [ untyped $ isF32 y / (pi * (isF32 x * isF32 x + isF32 y * isF32 y)),
       untyped $ -isF32 x / (pi * (isF32 x * isF32 x + isF32 y * isF32 y))
     ]
 pdBuiltin "atan2pi_64" [x, y] =
   Just
-    [ untyped $ -isF64 y / (pi * (isF64 x * isF64 x + isF64 y * isF64 y)),
+    [ untyped $ isF64 y / (pi * (isF64 x * isF64 x + isF64 y * isF64 y)),
       untyped $ -isF64 x / (pi * (isF64 x * isF64 x + isF64 y * isF64 y))
     ]
 pdBuiltin "tanh16" [x] =
@@ -392,19 +404,25 @@ pdBuiltin "lerp64" [v0, v1, t] =
     ]
 pdBuiltin "ldexp16" [x, y] =
   Just
-    [ untyped $ 2 ** isF16 x,
-      untyped $ log 2 * (2 ** isF16 y) * isF16 x
+    [ untyped $ 2 ** y',
+      untyped $ log 2 * (2 ** y') * isF16 x
     ]
+  where
+    y' = isF16 $ ConvOpExp (SIToFP Int32 Float16) y
 pdBuiltin "ldexp32" [x, y] =
   Just
-    [ untyped $ 2 ** isF32 x,
-      untyped $ log 2 * (2 ** isF32 y) * isF32 x
+    [ untyped $ 2 ** y',
+      untyped $ log 2 * (2 ** y') * isF32 x
     ]
+  where
+    y' = isF32 $ ConvOpExp (SIToFP Int32 Float32) y
 pdBuiltin "ldexp64" [x, y] =
   Just
-    [ untyped $ 2 ** isF64 x,
-      untyped $ log 2 * (2 ** isF64 y) * isF64 x
+    [ untyped $ 2 ** y',
+      untyped $ log 2 * (2 ** y') * isF64 x
     ]
+  where
+    y' = isF64 $ ConvOpExp (SIToFP Int32 Float64) y
 pdBuiltin "erf16" [z] =
   Just [untyped $ (2 / sqrt pi) * exp (negate (isF16 z * isF16 z))]
 pdBuiltin "erf32" [z] =
@@ -417,12 +435,27 @@ pdBuiltin "erfc32" [z] =
   Just [untyped $ negate $ (2 / sqrt pi) * exp (negate (isF32 z * isF32 z))]
 pdBuiltin "erfc64" [z] =
   Just [untyped $ negate $ (2 / sqrt pi) * exp (negate (isF64 z * isF64 z))]
-pdBuiltin "copysign16" [_x, y] =
-  Just [untyped $ 1 * isF16 (UnOpExp (FSignum Float16) y), fConst Float16 0]
-pdBuiltin "copysign32" [_x, y] =
-  Just [untyped $ 1 * isF32 (UnOpExp (FSignum Float32) y), fConst Float32 0]
-pdBuiltin "copysign64" [_x, y] =
-  Just [untyped $ 1 * isF64 (UnOpExp (FSignum Float64) y), fConst Float64 0]
+pdBuiltin "copysign16" [x, y] =
+  Just
+    [ untyped $
+        isF16 (UnOpExp (FSignum Float16) x)
+          * isF16 (FunExp "copysign16" [fConst Float16 1, y] $ FloatType Float16),
+      fConst Float16 0
+    ]
+pdBuiltin "copysign32" [x, y] =
+  Just
+    [ untyped $
+        isF32 (UnOpExp (FSignum Float32) x)
+          * isF32 (FunExp "copysign32" [fConst Float32 1, y] $ FloatType Float32),
+      fConst Float32 0
+    ]
+pdBuiltin "copysign64" [x, y] =
+  Just
+    [ untyped $
+        isF64 (UnOpExp (FSignum Float64) x)
+          * isF64 (FunExp "copysign64" [fConst Float64 1, y] $ FloatType Float64),
+      fConst Float64 0
+    ]
 pdBuiltin h [x, _y, _z]
   | Just t <- isCondFun $ nameToText h =
       Just
@@ -470,6 +503,9 @@ pdBuiltin "ceil64" [_] = Just [fConst Float64 0]
 pdBuiltin "floor16" [_] = Just [fConst Float16 0]
 pdBuiltin "floor32" [_] = Just [fConst Float32 0]
 pdBuiltin "floor64" [_] = Just [fConst Float64 0]
+pdBuiltin "trunc16" [_] = Just [fConst Float16 0]
+pdBuiltin "trunc32" [_] = Just [fConst Float32 0]
+pdBuiltin "trunc64" [_] = Just [fConst Float64 0]
 pdBuiltin "nextafter16" [_, _] = Just [fConst Float16 1, fConst Float16 0]
 pdBuiltin "nextafter32" [_, _] = Just [fConst Float32 1, fConst Float32 0]
 pdBuiltin "nextafter64" [_, _] = Just [fConst Float64 1, fConst Float64 0]
@@ -486,3 +522,10 @@ pdBuiltin "popc16" [_] = Just [iConst Int32 0]
 pdBuiltin "popc32" [_] = Just [iConst Int32 0]
 pdBuiltin "popc64" [_] = Just [iConst Int32 0]
 pdBuiltin _ _ = Nothing
+
+-- The factor corresponding to shifting by the given amount, which is
+-- masked to the bit width.
+shiftFactor :: IntType -> PrimExp VName -> PrimExp VName
+shiftFactor it b =
+  BinOpExp (UPow it) (iConst it 2) $
+    BinOpExp (And it) b (iConst it (8 * intByteSize it - 1))

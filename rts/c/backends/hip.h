@@ -168,6 +168,8 @@ struct futhark_context {
   lock_t lock;
   char *error;
   lock_t error_lock;
+  lock_t mem_lock; // Protects the memory usage statistics.
+  lock_t log_lock; // Protect logging stream.
   FILE *log;
   struct constants *constants;
   struct free_list free_list;
@@ -181,6 +183,8 @@ struct futhark_context {
   void* global_failure_args;
   // True if a potentially failing kernel has been enqueued.
   int32_t failure_is_an_option;
+  void* bookkeeping_counters;
+  void* bookkeeping_locks;
   int total_runs;
   long int total_runtime;
   int64_t peak_mem_usage_device;
@@ -553,7 +557,8 @@ static struct hip_event* hip_event_new(struct futhark_context* ctx) {
   }
 }
 
-static int hip_event_report(struct str_builder* sb, struct hip_event* e) {
+static int hip_event_report(struct str_builder* sb, void* p) {
+  struct hip_event* e = (struct hip_event*)p;
   float ms;
   hipError_t err;
   if ((err = hipEventElapsedTime(&ms, e->start, e->end)) != hipSuccess) {
@@ -576,6 +581,16 @@ static int hip_event_report(struct str_builder* sb, struct hip_event* e) {
   return 0;
 }
 
+static int zero_bookkeeping(struct futhark_context* ctx) {
+  HIP_SUCCEED_OR_RETURN(hipMemsetAsync(ctx->bookkeeping_counters, 0,
+                                       sizeof(int32_t)*bookkeeping_counters_size,
+                                       ctx->stream));
+  HIP_SUCCEED_OR_RETURN(hipMemsetAsync(ctx->bookkeeping_locks, 0,
+                                       sizeof(int32_t)*bookkeeping_locks_size,
+                                       ctx->stream));
+  return 0;
+}
+
 int futhark_context_sync(struct futhark_context* ctx) {
   HIP_SUCCEED_OR_RETURN(hipStreamSynchronize(ctx->stream));
   if (ctx->failure_is_an_option) {
@@ -593,6 +608,11 @@ int futhark_context_sync(struct futhark_context* ctx) {
       HIP_SUCCEED_OR_RETURN(hipMemcpyHtoD(ctx->global_failure,
                                           &no_failure,
                                           sizeof(int32_t)));
+
+      // The failing kernel may have left the bookkeeping buffers nonzero.
+      if (zero_bookkeeping(ctx) != 0) {
+        return 1;
+      }
 
       int64_t args[max_failure_args+1];
       HIP_SUCCEED_OR_RETURN(hipMemcpyDtoH(&args,
@@ -683,6 +703,12 @@ int backend_context_setup(struct futhark_context* ctx) {
   // The +1 is to avoid zero-byte allocations.
   HIP_SUCCEED_FATAL(hipMalloc(&ctx->global_failure_args, sizeof(int64_t)*(max_failure_args+1)));
 
+  HIP_SUCCEED_FATAL(hipMalloc(&ctx->bookkeeping_counters, sizeof(int32_t)*bookkeeping_counters_size));
+  HIP_SUCCEED_FATAL(hipMalloc(&ctx->bookkeeping_locks, sizeof(int32_t)*bookkeeping_locks_size));
+  if (zero_bookkeeping(ctx) != 0) {
+    return 1;
+  }
+
   if ((ctx->kernels = init_builtin_kernels(ctx)) == NULL) {
     return 1;
   }
@@ -695,7 +721,11 @@ void backend_context_teardown(struct futhark_context* ctx) {
     free_builtin_kernels(ctx, ctx->kernels);
     hipFree(ctx->global_failure);
     hipFree(ctx->global_failure_args);
-    HIP_SUCCEED_FATAL(gpu_free_all(ctx));
+    hipFree(ctx->bookkeeping_counters);
+    hipFree(ctx->bookkeeping_locks);
+    if (gpu_free_all(ctx) != FUTHARK_SUCCESS) {
+      futhark_panic(-1, "Failed to free GPU memory:\n%s", ctx->error);
+    }
     HIP_SUCCEED_FATAL(hipStreamDestroy(ctx->stream));
     HIP_SUCCEED_FATAL(hipModuleUnload(ctx->module));
   }
@@ -733,7 +763,7 @@ static int gpu_scalar_to_device(struct futhark_context* ctx,
               provenance,
               NULL,
               event,
-              (event_report_fn)hip_event_report);
+              hip_event_report);
     HIP_SUCCEED_FATAL(hipEventRecord(event->start, ctx->stream));
   }
   HIP_SUCCEED_OR_RETURN(hipMemcpyHtoD((unsigned char*)dst + offset, src, size));
@@ -754,7 +784,7 @@ static int gpu_scalar_from_device(struct futhark_context* ctx,
               provenance,
               NULL,
               event,
-              (event_report_fn)hip_event_report);
+              hip_event_report);
     HIP_SUCCEED_FATAL(hipEventRecord(event->start, ctx->stream));
   }
   HIP_SUCCEED_OR_RETURN(hipMemcpyDtoH(dst, (unsigned char*)src + offset, size));
@@ -776,7 +806,7 @@ static int gpu_memcpy(struct futhark_context* ctx,
               provenance,
               NULL,
               event,
-              (event_report_fn)hip_event_report);
+              hip_event_report);
     HIP_SUCCEED_FATAL(hipEventRecord(event->start, ctx->stream));
   }
   HIP_SUCCEED_OR_RETURN(hipMemcpyWithStream((unsigned char*)dst+dst_offset, (unsigned char*)src+src_offset,
@@ -801,7 +831,7 @@ static int memcpy_host2gpu(struct futhark_context* ctx,
                 provenance,
                 NULL,
                 event,
-                (event_report_fn)hip_event_report);
+                hip_event_report);
       HIP_SUCCEED_FATAL(hipEventRecord(event->start, ctx->stream));
     }
     if (sync) {
@@ -835,7 +865,7 @@ static int memcpy_gpu2host(struct futhark_context* ctx,
                 provenance,
                 NULL,
                 event,
-                (event_report_fn)hip_event_report);
+                hip_event_report);
       HIP_SUCCEED_FATAL(hipEventRecord(event->start, ctx->stream));
     }
     if (sync) {
@@ -899,7 +929,7 @@ static int gpu_launch_kernel(struct futhark_context* ctx,
               provenance,
               kvs,
               event,
-              (event_report_fn)hip_event_report);
+              hip_event_report);
   }
 
   HIP_SUCCEED_OR_RETURN

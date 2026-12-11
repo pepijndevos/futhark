@@ -1,3 +1,6 @@
+-- ==
+-- tags { no_webgpu }
+
 module complex (n: real) = {
   type t = {r: n.t, i: n.t}
   def complex r i : t = {r, i}
@@ -90,9 +93,9 @@ module fft (r: real) = {
     in A'''
 }
 
-module fft32 = fft f64
+module fft32 = fft f32
 
-entry bench3d32 (A: [][][]f64) =
+entry bench3d32 (A: [][][]f32) =
   #[unsafe]
   map (map (map fft32.real)) A
   |> fft32.gfft3 false
