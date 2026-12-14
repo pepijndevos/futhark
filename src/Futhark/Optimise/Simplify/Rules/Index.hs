@@ -9,6 +9,7 @@ where
 
 import Control.Monad (guard)
 import Data.Bifunctor (first)
+import Data.Bits qualified as Bits
 import Data.List qualified as L
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe
@@ -93,8 +94,7 @@ simplifyIndexing vtable seType idd (Slice inds) consuming consumed =
         all (worthInlining . untyped) inds'',
         arr `ST.available` vtable,
         all (`ST.elem` vtable) (unCerts cs),
-        not consuming,
-        not $ consumed arr,
+        forwardable (Var arr),
         Just (ordering, inds''') <- first concat . unzip <$> mapM okIdx inds'',
         length ordering == length matches,
         Just perm <- L.sort ordering `isPermutationOf` ordering ->
@@ -139,16 +139,11 @@ simplifyIndexing vtable seType idd (Slice inds) consuming consumed =
             i_stride' <- asIntS to_it i_stride
             let mul = BinOpExp $ Mul to_it OverflowWrap
                 add = BinOpExp $ Add to_it OverflowWrap
+                int = primExpFromSubExp (IntType to_it)
             i_offset'' <-
-              toSubExp "iota_offset" $
-                ( primExpFromSubExp (IntType to_it) x
-                    `mul` primExpFromSubExp (IntType to_it) s
-                )
-                  `add` primExpFromSubExp (IntType to_it) i_offset'
+              toSubExp "iota_offset" $ int x `add` (int i_offset' `mul` int s)
             i_stride'' <-
-              letSubExp "iota_offset" $
-                BasicOp $
-                  BinOp (Mul Int64 OverflowWrap) s i_stride'
+              toSubExp "iota_stride" $ int s `mul` int i_stride'
             fmap (SubExpResult cs) $
               letSubExp "slice_iota" $
                 BasicOp $
@@ -159,12 +154,10 @@ simplifyIndexing vtable seType idd (Slice inds) consuming consumed =
           <$> subExpSlice (sliceSlice (primExpSlice ais) (primExpSlice (Slice inds)))
     Just (Replicate (Shape [_]) (Var vv), cs)
       | [DimFix {}] <- inds,
-        ST.available vv vtable ->
+        forwardable (Var vv) ->
           Just $ pure $ SubExpResult cs $ Var vv
       | DimFix {} : is' <- inds,
-        not consuming,
-        not $ consumed vv,
-        ST.available vv vtable ->
+        forwardable (Var vv) ->
           Just $ pure $ IndexResult cs vv $ Slice is'
     Just (Replicate (Shape [_]) val@(Constant _), cs)
       | [DimFix {}] <- inds, not consuming -> Just $ pure $ SubExpResult cs val
@@ -178,19 +171,17 @@ simplifyIndexing vtable seType idd (Slice inds) consuming consumed =
             pure $ IndexResult cs arr $ Slice $ ds_inds' ++ rest_inds
       where
         index DimFix {} = Nothing
-        index (DimSlice _ n s) = Just (n, DimSlice (constant (0 :: Int64)) n s)
+        index (DimSlice _ n _) = Just (n, DimSlice (constant (0 :: Int64)) n (constant (1 :: Int64)))
     Just (Replicate (Shape []) (Var src), cs)
       | Just dims <- arrayDims <$> seType (Var src),
         length inds == length dims,
-        not $ consumed src,
+        forwardable (Var src),
         -- It is generally not safe to simplify a slice of a copy,
         -- because the result may be used in an in-place update of the
         -- original.  But we know this can only happen if the original
         -- is bound the same depth as we are!
         all (isJust . dimFix) inds
-          || maybe True ((ST.loopDepth vtable /=) . ST.entryDepth) (ST.lookup src vtable),
-        not consuming,
-        ST.available src vtable ->
+          || maybe True ((ST.loopDepth vtable /=) . ST.entryDepth) (ST.lookup src vtable) ->
           Just $ pure $ IndexResult cs src $ Slice inds
     Just (Concat d (x :| xs) _, cs)
       | -- HACK: simplifying the indexing of an N-array concatenation
@@ -256,17 +247,26 @@ simplifyIndexing vtable seType idd (Slice inds) consuming consumed =
       pure (op, def_cs)
 
     -- Whether the result may be replaced by 'se' (or a slice of it),
-    -- which makes the result alias 'se'. This is only valid if 'se'
-    -- has not been consumed already, is not consumed later, and the
-    -- result itself is not consumed.
+    -- which makes the result alias 'se' and everything 'se' aliases. This
+    -- is only valid if 'se' has not been consumed already, neither 'se' nor
+    -- anything it aliases is consumed later, and the result itself is not
+    -- consumed.
     forwardable (Constant _) = True
     forwardable (Var v) =
-      not consuming && not (consumed v) && ST.available v vtable
+      not consuming
+        && not (consumed v)
+        && not (any consumed (namesToList (ST.lookupAliases v vtable)))
+        && ST.available v vtable
 
     worthInlining e
       | primExpSizeAtLeast 20 e = False -- totally ad-hoc.
       | otherwise = worthInlining' e
-    worthInlining' (BinOpExp Pow {} _ _) = False
+    worthInlining' (BinOpExp SPow {} (ValueExp (IntValue x)) _) =
+      isPowOf2 (valueIntegral x)
+    worthInlining' (BinOpExp SPow {} _ _) = False
+    worthInlining' (BinOpExp UPow {} (ValueExp (IntValue x)) _) =
+      isPowOf2 (valueIntegral x)
+    worthInlining' (BinOpExp UPow {} _ _) = False
     worthInlining' (BinOpExp FPow {} _ _) = False
     worthInlining' (BinOpExp _ x y) = worthInlining' x && worthInlining' y
     worthInlining' (CmpOpExp _ x y) = worthInlining' x && worthInlining' y
@@ -278,6 +278,9 @@ simplifyIndexing vtable seType idd (Slice inds) consuming consumed =
       | isJust $ isCondFun f = all worthInlining' args
       | otherwise = False
     worthInlining' _ = True
+
+    isPowOf2 :: Integer -> Bool
+    isPowOf2 x = x > 0 && x Bits..&. (x - 1) == 0
 
     isConcat v
       | Just (Concat {}, _) <- defOf v =

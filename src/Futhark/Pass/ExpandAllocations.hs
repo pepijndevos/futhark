@@ -24,13 +24,13 @@ import Futhark.IR.Mem.LMAD qualified as LMAD
 import Futhark.MonadFreshNames
 import Futhark.Optimise.Simplify.Rep (addScopeWisdom)
 import Futhark.Pass
+import Futhark.Pass.AddGrid (mkVirtGrid)
 import Futhark.Pass.ExplicitAllocations.GPU (explicitAllocationsInStms)
 import Futhark.Pass.Flatten.Builtins (mkSegSpace)
 import Futhark.Tools
 import Futhark.Transform.CopyPropagate (copyPropagateInFun)
 import Futhark.Transform.Rename (renamePat, renameStm)
 import Futhark.Transform.Substitute
-import Futhark.Transform.ToGPU (segThread)
 import Futhark.Util (mapAccumLM)
 import Prelude hiding (quot)
 
@@ -161,7 +161,7 @@ transformExp (WithAcc inputs lam) = do
           -- allocations inside the update function.
           lvl = SegThread SegNoVirt Nothing
           (op_lam', lam_allocs) =
-            extractLambdaAllocations (lvl, [0]) bound_outside mempty op_lam
+            extractLambdaAllocations (lvl, [0], Nothing) bound_outside mempty op_lam
           variantAlloc (_, Var v, _) = v `notNameIn` bound_outside
           variantAlloc _ = False
           (variant_allocs, invariant_allocs) = M.partition variantAlloc lam_allocs
@@ -178,7 +178,9 @@ transformExp (WithAcc inputs lam) = do
       let num_is = shapeRank shape
           is = map paramName $ take num_is $ lambdaParams op_lam
       (alloc_stms, alloc_offsets) <-
-        genericExpandedInvariantAllocations (const $ const (shape, map le64 is)) invariant_allocs
+        genericExpandedInvariantAllocations
+          (const $ const (map pe64 $ shapeDims shape, map le64 is))
+          invariant_allocs
 
       scope <- askScope
       let scope' = scopeOf op_lam <> scope <> scopeOf alloc_stms
@@ -188,26 +190,12 @@ transformExp (WithAcc inputs lam) = do
 transformExp e =
   pure (mempty, e)
 
-ensureGridKnown :: SegLevel -> ExpandM (Stms GPUMem, SegLevel, KernelGrid)
+ensureGridKnown :: SegLevel -> ExpandM (SegLevel, KernelGrid)
 ensureGridKnown lvl =
   case lvl of
-    SegThread _ (Just grid) -> pure (mempty, lvl, grid)
-    SegBlock _ (Just grid) -> pure (mempty, lvl, grid)
-    SegThread virt Nothing -> mkGrid (SegThread virt)
-    SegBlock virt Nothing -> mkGrid (SegBlock virt)
-    SegThreadInBlock {} -> error "ensureGridKnown: SegThreadInBlock"
-  where
-    mkGrid f = do
-      (grid, stms) <-
-        runBuilder $
-          KernelGrid
-            <$> (Count <$> getSize "num_tblocks" SizeGrid)
-            <*> (Count <$> getSize "tblock_size" SizeThreadBlock)
-      pure (stms, f $ Just grid, grid)
-
-    getSize desc size_class = do
-      size_key <- nameFromText . prettyText <$> newVName desc
-      letSubExp desc $ Op $ Inner $ SizeOp $ GetSize size_key size_class
+    SegThread _ (Just grid) -> pure (lvl, grid)
+    SegBlock _ (Just grid) -> pure (lvl, grid)
+    _ -> error $ "ensureGridKnown: bad lvl " <> show lvl
 
 transformScanRed ::
   SegLevel ->
@@ -217,7 +205,7 @@ transformScanRed ::
   ExpandM (Stms GPUMem, (SegLevel, [Lambda GPUMem], KernelBody GPUMem))
 transformScanRed lvl space ops kbody = do
   bound_outside <- asks $ namesFromList . M.keys
-  let user = (lvl, [le64 $ segFlat space])
+  let user = (lvl, [le64 $ segFlat space], Nothing)
       (kbody', kbody_allocs) =
         extractKernelBodyAllocations user bound_outside bound_in_kernel kbody
       (ops', ops_allocs) =
@@ -238,6 +226,15 @@ transformScanRed lvl space ops kbody = do
     Nothing ->
       pure ()
 
+  case loopCarriedMem $ bodyStms kbody <> foldMap (bodyStms . lambdaBody) ops of
+    v : _ ->
+      throwError $
+        "Cannot handle memory block "
+          ++ prettyString v
+          ++ " that is allocated in a loop body and used in the next iteration."
+    [] ->
+      pure ()
+
   case lvl of
     SegBlock {}
       | not $ null variant_allocs ->
@@ -248,12 +245,12 @@ transformScanRed lvl space ops kbody = do
   if null variant_allocs && null invariant_allocs
     then pure (mempty, (lvl, ops, kbody))
     else do
-      (lvl_stms, lvl', grid) <- ensureGridKnown lvl
+      (lvl', grid) <- ensureGridKnown lvl
       allocsForBody variant_allocs invariant_allocs grid space kbody kbody' $
         \offsets alloc_stms kbody'' -> do
           ops'' <- forM ops' $ \op' ->
             localScope (scopeOf op') $ offsetMemoryInLambda offsets op'
-          pure (lvl_stms <> alloc_stms, (lvl', ops'', kbody''))
+          pure (alloc_stms, (lvl', ops'', kbody''))
   where
     bound_in_kernel =
       namesFromList (M.keys $ scopeOfSegSpace space)
@@ -343,8 +340,48 @@ memoryRequirements grid space kstms variant_allocs invariant_allocs = do
 type Exp64 = TPrimExp Int64 VName
 
 -- | Identifying the spot where an allocation occurs in terms of its
--- level and unique thread ID.
-type User = (SegLevel, [Exp64])
+-- level and unique thread ID. For a 'SegThreadInBlock' user, also the
+-- size of its index space, if that is bound outside the kernel.
+type User = (SegLevel, [Exp64], Maybe Exp64)
+
+-- | Memory blocks bound in a loop body and carried into the next iteration.
+-- Each allocation gets a single block, so such a loop would overwrite memory
+-- that is still in use. Double buffering is supposed to remove these.
+loopCarriedMem :: Stms GPUMem -> [VName]
+loopCarriedMem = execWriter . onStms
+  where
+    onStms = mapM_ $ onExp . stmExp
+
+    onExp e = do
+      case e of
+        Loop merge _ body ->
+          tell
+            [ v
+            | (p, SubExpRes _ (Var v)) <- zip (map fst merge) (bodyResult body),
+              MemMem space <- [paramDec p],
+              notScalar space,
+              v `nameIn` boundInBody body
+            ]
+        _ -> pure ()
+      void $ mapExpM mapper e
+
+    mapper =
+      (identityMapper @GPUMem)
+        { mapOnBody = \_ body -> body <$ onStms (bodyStms body),
+          mapOnOp = onOp
+        }
+
+    onOp (Inner (SegOp op)) = Inner . SegOp <$> mapSegOpM segMapper op
+    onOp op = pure op
+
+    segMapper =
+      identitySegOpMapper
+        { mapOnSegBinOpLambda = onLambda,
+          mapOnSegPostOpLambda = onLambda,
+          mapOnSegOpBody = \kbody -> kbody <$ onStms (bodyStms kbody)
+        }
+
+    onLambda lam = lam <$ onStms (bodyStms (lambdaBody lam))
 
 -- | A description of allocations that have been extracted, and how
 -- much memory (and which space) is needed.
@@ -404,7 +441,7 @@ extractGenericBodyAllocations user bound_outside bound_kernel get_stms set_stms 
    in (set_stms (stmsFromList stms) body, allocs)
 
 expandable :: User -> Space -> Bool
-expandable (SegBlock {}, _) (Space "shared") = False
+expandable (SegBlock {}, _, _) (Space "shared") = False
 expandable _ ScalarSpace {} = False
 expandable _ _ = True
 
@@ -447,12 +484,21 @@ extractStmAllocations user bound_outside bound_kernel stm = do
       tell allocs
       pure body'
 
-    onOp (_, user_ids) (Inner (SegOp op)) =
+    onOp (_, user_ids, _) (Inner (SegOp op)) =
       Inner . SegOp <$> mapSegOpM (opMapper user'') op
       where
+        dims = segSpaceDims $ segSpace op
         user'' =
-          (segLevel op, user_ids ++ [le64 (segFlat (segSpace op))])
+          (segLevel op, user_ids ++ [le64 (segFlat (segSpace op))], extent)
+        extent
+          | SegThreadInBlock {} <- segLevel op,
+            all boundOutside dims =
+              Just $ product $ map pe64 dims
+          | otherwise = Nothing
     onOp _ op = pure op
+
+    boundOutside (Var v) = v `nameIn` bound_outside
+    boundOutside Constant {} = True
 
     opMapper user' =
       identitySegOpMapper
@@ -472,7 +518,7 @@ extractStmAllocations user bound_outside bound_kernel stm = do
       pure lam {lambdaBody = body}
 
 genericExpandedInvariantAllocations ::
-  (User -> Space -> (Shape, [Exp64])) -> Extraction -> ExpandM (Stms GPUMem, RebaseMap)
+  (User -> Space -> ([Exp64], [Exp64])) -> Extraction -> ExpandM (Stms GPUMem, RebaseMap)
 genericExpandedInvariantAllocations getNumUsers invariant_allocs = do
   -- We expand the invariant allocations by adding an inner dimension
   -- equal to the number of kernel threads.
@@ -485,22 +531,20 @@ genericExpandedInvariantAllocations getNumUsers invariant_allocs = do
           allocpat = Pat [PatElem mem $ MemMem space]
       total_size <-
         letExp "total_size" <=< toExp . product $
-          pe64 per_thread_size : map pe64 (shapeDims num_users)
+          pe64 per_thread_size : num_users
       letBind allocpat $ Op $ Alloc (Var total_size) space
       pure $ M.singleton mem $ newBase user space
 
     newBaseThread user space _old_shape =
-      let (users_shape, user_ids) = getNumUsers user space
-          dims = map pe64 (shapeDims users_shape)
+      let (dims, user_ids) = getNumUsers user space
        in ( flattenIndex dims user_ids,
             product dims
           )
 
-    newBase user@(SegThreadInBlock {}, _) space = newBaseThread user space
-    newBase user@(SegThread {}, _) space = newBaseThread user space
-    newBase user@(SegBlock {}, _) space = \_old_shape ->
-      let (users_shape, user_ids) = getNumUsers user space
-          dims = map pe64 (shapeDims users_shape)
+    newBase user@(SegThreadInBlock {}, _, _) space = newBaseThread user space
+    newBase user@(SegThread {}, _, _) space = newBaseThread user space
+    newBase user@(SegBlock {}, _, _) space = \_old_shape ->
+      let (dims, user_ids) = getNumUsers user space
        in ( flattenIndex dims user_ids,
             product dims
           )
@@ -514,15 +558,19 @@ expandedInvariantAllocations ::
 expandedInvariantAllocations num_threads (Count num_tblocks) (Count tblock_size) =
   genericExpandedInvariantAllocations getNumUsers
   where
-    getNumUsers (SegThread {}, [gtid]) _ = (Shape [num_threads], [gtid])
-    getNumUsers (SegThread {}, [gid, ltid]) _ = (Shape [num_tblocks, tblock_size], [gid, ltid])
-    getNumUsers (SegThreadInBlock {}, [gtid]) _ = (Shape [num_threads], [gtid])
-    getNumUsers (SegThreadInBlock {}, [_gid, ltid]) (Space "shared") =
-      (Shape [tblock_size], [ltid])
-    getNumUsers (SegThreadInBlock {}, [gid, ltid]) (Space "device") =
-      (Shape [num_tblocks, tblock_size], [gid, ltid])
-    getNumUsers (SegBlock {}, [gid]) _ = (Shape [num_tblocks], [gid])
+    getNumUsers (SegThread {}, [gtid], _) _ = ([pe64 num_threads], [gtid])
+    getNumUsers (SegThread {}, [gid, ltid], _) _ =
+      ([pe64 num_tblocks, pe64 tblock_size], [gid, ltid])
+    getNumUsers (SegThreadInBlock {}, [gtid], _) _ = ([pe64 num_threads], [gtid])
+    getNumUsers (SegThreadInBlock {}, [_gid, ltid], extent) (Space "shared") =
+      ([inBlockUsers extent], [ltid])
+    getNumUsers (SegThreadInBlock {}, [gid, ltid], extent) (Space "device") =
+      ([pe64 num_tblocks, inBlockUsers extent], [gid, ltid])
+    getNumUsers (SegBlock {}, [gid], _) _ = ([pe64 num_tblocks], [gid])
     getNumUsers user space = error $ "getNumUsers: unhandled " ++ show (user, space)
+
+    -- The number of threads in a block that use an in-block allocation.
+    inBlockUsers = maybe (pe64 tblock_size) (sMin64 (pe64 tblock_size))
 
 expandedVariantAllocations ::
   SubExp ->
@@ -770,9 +818,9 @@ offsetMemoryInBodyReturns _ br = br
 
 offsetMemoryInLambda :: RebaseMap -> Lambda GPUMem -> OffsetM (Lambda GPUMem)
 offsetMemoryInLambda offsets lam = do
-  body <- inScopeOf lam $ offsetMemoryInBody offsets $ lambdaBody lam
-  let params = map (offsetMemoryInParam offsets) $ lambdaParams lam
-  pure $ lam {lambdaBody = body, lambdaParams = params}
+  let lam' = lam {lambdaParams = map (offsetMemoryInParam offsets) (lambdaParams lam)}
+  body <- inScopeOf lam' $ offsetMemoryInBody offsets $ lambdaBody lam'
+  pure $ lam' {lambdaBody = body}
 
 -- A loop may have memory parameters, and those memory blocks may
 -- be expanded.  We assume (but do not check - FIXME) that if the
@@ -1115,11 +1163,12 @@ sliceKernelSizes num_threads sizes space kstms = do
             max_lam
             (replicate num_sizes $ intConst Int64 0)
             mempty
-    lvl <- segThread "segred"
+
+    grid <- mkVirtGrid
 
     addStms
       =<< mapM renameStm
-      =<< nonSegRed lvl pat w [red_op] size_lam' [thread_space_iota]
+      =<< nonSegRed (SegThread SegVirt (Just grid)) pat w [red_op] size_lam' [thread_space_iota]
 
     size_sums <- forM (patNames pat) $ \threads_max ->
       letExp "size_sum" $

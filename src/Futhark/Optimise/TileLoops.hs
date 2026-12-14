@@ -170,20 +170,24 @@ tileInBody branch_variant initial_variance initial_lvl initial_space res_ts (Bod
         not $ any ((`nameIn` freeIn merge) . paramName . fst) merge,
         Just (prestms', poststms') <-
           preludeToPostlude variance prestms stm_to_tile (stmsFromList poststms) = do
-          let branch_variant' =
-                branch_variant
-                  <> mconcat
-                    ( map
-                        (flip (M.findWithDefault mempty) variance)
-                        (namesToList (freeIn bound))
-                    )
+          let look = foldMap (`lookupVariance` variance) . namesToList . freeIn
+              branch_variant' = branch_variant <> look bound
               merge_params = map fst merge
+              -- The tiled loop keeps a private copy of each loop parameter per
+              -- thread, so treat them as variant to every thread. TODO: if
+              -- necessary, we can do fixpoint iteration to detect more precise
+              -- variance.
+              all_gtids = namesFromList $ map fst $ unSegSpace initial_space
+              variance' =
+                M.insert i (look bound) $
+                  M.fromList [(paramName p, all_gtids) | p <- merge_params]
+                    <> variance
 
           maybe_tiled <-
             localScope (M.insert i (IndexName it) $ scopeOfFParams merge_params)
               $ tileInBody
                 branch_variant'
-                variance
+                variance'
                 initial_lvl
                 initial_space
                 (map paramType merge_params)
@@ -192,8 +196,8 @@ tileInBody branch_variant initial_variance initial_lvl initial_space res_ts (Bod
           case maybe_tiled of
             Nothing -> next
             Just tiled ->
-              Just
-                <$> tileLoop
+              maybe next (pure . Just)
+                =<< tileLoop
                   initial_space
                   variance
                   prestms'
@@ -367,7 +371,7 @@ tileLoop ::
   SubExp ->
   Stms GPU ->
   Result ->
-  TileM (Stms GPU, Tiling, TiledBody)
+  TileM (Maybe (Stms GPU, Tiling, TiledBody))
 tileLoop initial_space variance prestms used_in_body (host_stms, tiling, tiledBody) res_ts pat aux merge i it bound poststms poststms_res = do
   let prestms_used = used_in_body <> freeIn poststms <> freeIn poststms_res
       ( invariant_prestms,
@@ -438,7 +442,12 @@ tileLoop initial_space variance prestms used_in_body (host_stms, tiling, tiledBo
 
         postludeGeneric tiling (privstms <> inloop_privstms) pat accs' poststms poststms_res res_ts
 
-  pure (host_stms, tiling, tiledBody')
+  -- The tiled loop is executed by the whole block, so its bound may not be
+  -- computed by the per-thread prelude.
+  pure $
+    if freeIn bound `namesIntersect` boundByStms precomputed_variant_prestms
+      then Nothing
+      else Just (host_stms, tiling, tiledBody')
   where
     tiled_kdims =
       namesFromList $

@@ -1070,6 +1070,14 @@ intrinsics =
                     $ RetType []
                     $ Scalar
                     $ t_a Fresh
+                ),
+                ( "io_savevalue",
+                  IntrinsicPolyFun
+                    [sp_k, tp_a]
+                    [ Array Observe (shape [k]) (Prim $ Unsigned Int8),
+                      Scalar $ t_a Observe
+                    ]
+                    $ RetType [] (Scalar $ tupleRecord [])
                 )
               ]
               ++
@@ -1535,7 +1543,9 @@ similarExps
   (AppExp (BinOp (op2, _) _ (x2, _) (y2, _) _) _)
     | op1 == op2 = Just [(x1, x2), (y1, y2)]
 similarExps (AppExp (Apply f1 args1 _) _) (AppExp (Apply f2 args2 _) _)
-  | f1 == f2 = Just $ zip (map snd $ NE.toList args1) (map snd $ NE.toList args2)
+  | f1 == f2,
+    length args1 == length args2 =
+      Just $ zip (map snd $ NE.toList args1) (map snd $ NE.toList args2)
 similarExps (AppExp (Index arr1 slice1 _) _) (AppExp (Index arr2 slice2 _) _)
   | arr1 == arr2,
     length slice1 == length slice2 =
@@ -1583,7 +1593,8 @@ similarExps (OpSectionLeft op1 _ x1 _ _ _) (OpSectionLeft op2 _ x2 _ _ _)
 similarExps (OpSectionRight op1 _ x1 _ _ _) (OpSectionRight op2 _ x2 _ _ _)
   | op1 == op2 = Just [(x1, x2)]
 similarExps (UpdateSection steps1 _ _) (UpdateSection steps2 _ _)
-  | length steps1 == length steps2 = concat <$> zipWithM similarStep steps1 steps2
+  | length steps1 == length steps2 =
+      concat <$> zipWithM similarStep steps1 steps2
   where
     similarStep (UpdateStepField f1) (UpdateStepField f2)
       | f1 == f2 = Just []

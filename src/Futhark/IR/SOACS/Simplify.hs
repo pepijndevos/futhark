@@ -27,6 +27,7 @@ where
 
 import Control.Monad
 import Control.Monad.Identity
+import Control.Monad.Reader
 import Control.Monad.State
 import Control.Monad.Writer
 import Data.Bifunctor
@@ -89,6 +90,54 @@ simplifyConsts ::
 simplifyConsts =
   Simplify.simplifyStms simpleSOACS soacRules Engine.noExtraHoistBlockers mempty
 
+-- | We are willing to hoist potentially unsafe statements out of SOACs, but
+-- they must be protected by adding a branch on top of them.
+protectSOACHoisted ::
+  (Engine.SimplifiableRep rep) =>
+  SubExp ->
+  Engine.SimpleM rep (a, Stms (Wise rep)) ->
+  Engine.SimpleM rep (a, Stms (Wise rep))
+protectSOACHoisted w m = do
+  (x, stms) <- m
+  ops <- asks $ Engine.protectHoistedOpS . fst
+  stms' <- runBuilder_ $ do
+    if not $ all (safeExp . stmExp) stms
+      then do
+        is_nonempty <- checkIfNonEmpty
+        mapM_ (Engine.protectIf ops (not . safeExp) is_nonempty) stms
+      else addStms stms
+  pure (x, stms')
+  where
+    checkIfNonEmpty =
+      letSubExp "soac_nonempty" . BasicOp $
+        CmpOp (CmpSlt Int64) (intConst Int64 0) w
+
+simplifySOACLambda ::
+  (Simplify.SimplifiableRep rep, Engine.Simplifiable t) =>
+  SubExp ->
+  GLambda (Wise rep) t ->
+  Engine.SimpleM rep (GLambda (Wise rep) t, Stms (Wise rep))
+simplifySOACLambda w lam =
+  protectSOACHoisted w . Engine.enterLoop . local blockSlices $
+    Engine.simplifyLambda mempty lam
+  where
+    -- Slices are not worth hoisting out of SOACs by themselves. They are
+    -- cheap, and since they are not safe, a hoisted slice must be protected
+    -- by a (costly) fallback branch. However, we do hoist them when a hoisted
+    -- statement depends on them, as otherwise that statement would be blocked
+    -- as well, hence the soft block.
+    blockSlices (ops, env) =
+      let blockers = Engine.envHoistBlockers env
+          blockers' =
+            blockers
+              { Engine.blockHoistPar =
+                  Engine.blockHoistPar blockers `Engine.orIf` isSlice
+              }
+       in (ops, env {Engine.envHoistBlockers = blockers'})
+    isSlice _ _ (Let _ _ (BasicOp (Index _ slice)))
+      | not $ null $ sliceDims slice = Engine.SoftBlock
+    isSlice _ _ _ = Engine.NoBlock
+
 simplifySOAC ::
   (Simplify.SimplifiableRep rep) =>
   Simplify.SimplifyOp rep (SOAC (Wise rep))
@@ -112,15 +161,15 @@ simplifySOAC (WithVJP args lam lam_adj) = do
 simplifySOAC (FlatMap w arrs lam) = do
   w' <- Engine.simplify w
   arrs' <- mapM Engine.simplify arrs
-  (lam', hoisted_lam) <- Engine.enterLoop $ Engine.simplifyLambda mempty lam
+  (lam', hoisted_lam) <- simplifySOACLambda w lam
   pure (FlatMap w' arrs' lam', hoisted_lam)
-simplifySOAC (Stream outerdim arr nes lam) = do
-  outerdim' <- Engine.simplify outerdim
+simplifySOAC (Stream w arr nes lam) = do
+  w' <- Engine.simplify w
   nes' <- mapM Engine.simplify nes
   arr' <- mapM Engine.simplify arr
-  (lam', lam_hoisted) <- Engine.enterLoop $ Engine.simplifyLambda mempty lam
-  pure (Stream outerdim' arr' nes' lam', lam_hoisted)
-simplifySOAC (Hist w imgs ops bfun) = do
+  (lam', lam_hoisted) <- simplifySOACLambda w lam
+  pure (Stream w' arr' nes' lam', lam_hoisted)
+simplifySOAC (Hist w imgs ops lam) = do
   w' <- Engine.simplify w
   (ops', hoisted) <- fmap unzip $
     forM ops $ \(HistOp dests_w rf dests nes op) -> do
@@ -128,16 +177,16 @@ simplifySOAC (Hist w imgs ops bfun) = do
       rf' <- Engine.simplify rf
       dests' <- Engine.simplify dests
       nes' <- mapM Engine.simplify nes
-      (op', hoisted) <- Engine.enterLoop $ Engine.simplifyLambda mempty op
+      (op', hoisted) <- simplifySOACLambda w op
       pure (HistOp dests_w' rf' dests' nes' op', hoisted)
   imgs' <- mapM Engine.simplify imgs
-  (bfun', bfun_hoisted) <- Engine.enterLoop $ Engine.simplifyLambda mempty bfun
-  pure (Hist w' imgs' ops' bfun', mconcat hoisted <> bfun_hoisted)
+  (lam', lam_hoisted) <- simplifySOACLambda w lam
+  pure (Hist w' imgs' ops' lam', mconcat hoisted <> lam_hoisted)
 simplifySOAC (Screma w arrs (ScremaForm map_lam scans reds post_lam)) = do
   (scans', scans_hoisted) <- mapAndUnzipM simplifyScan scans
   (reds', reds_hoisted) <- mapAndUnzipM simplifyReduce reds
-  (map_lam', map_lam_hoisted) <- Engine.enterLoop $ Engine.simplifyLambda mempty map_lam
-  (post_lam', post_lam_hoisted) <- Engine.enterLoop $ Engine.simplifyLambda mempty post_lam
+  (map_lam', map_lam_hoisted) <- simplifySOACLambda w map_lam
+  (post_lam', post_lam_hoisted) <- simplifySOACLambda w post_lam
 
   (,)
     <$> ( Screma
@@ -165,8 +214,8 @@ simplifyReduce (Reduce comm lam nes) = do
 
 instance BuilderOps (Wise SOACS)
 
-instance TraverseOpStms (Wise SOACS) where
-  traverseOpStms = traverseSOACStms
+instance TraverseOpBodies (Wise SOACS) where
+  traverseOpBodies = traverseSOACBodies
 
 fixLambdaParams ::
   (MonadBuilder m, Buildable (Rep m), BuilderOps (Rep m)) =>
@@ -191,7 +240,7 @@ fixLambdaParams lam fixes = do
     maybeFix p (Just x) = letBindNames [paramName p] $ BasicOp $ SubExp x
     maybeFix _ Nothing = pure ()
 
-removeLambdaResults :: [Bool] -> Lambda rep -> Lambda rep
+removeLambdaResults :: (Buildable rep) => [Bool] -> Lambda rep -> Lambda rep
 removeLambdaResults keep lam =
   lam
     { lambdaBody = lam_body',
@@ -201,7 +250,7 @@ removeLambdaResults keep lam =
     keep' :: [a] -> [a]
     keep' = map snd . filter fst . zip (keep ++ repeat True)
     lam_body = lambdaBody lam
-    lam_body' = lam_body {bodyResult = keep' $ bodyResult lam_body}
+    lam_body' = mkBody (bodyStms lam_body) (keep' $ bodyResult lam_body)
     ret = keep' $ lambdaReturnType lam
 
 {-# NOINLINE soacRules #-}
@@ -317,7 +366,7 @@ liftIdentityMapping _ pat aux op
           let (pat', ses') = unzip mapresult
               fun' =
                 fun
-                  { lambdaBody = (lambdaBody fun) {bodyResult = subExpsRes ses'},
+                  { lambdaBody = mkBody (bodyStms (lambdaBody fun)) (subExpsRes ses'),
                     lambdaReturnType = rettype'
                   }
           auxing aux $ do
@@ -337,7 +386,7 @@ liftIdentityStreaming _ (Pat pes) aux (Stream w arrs nes lam)
       let (variant_map_ts, variant_map_pes, variant_map_res) = unzip3 variant_map
           lam' =
             lam
-              { lambdaBody = (lambdaBody lam) {bodyResult = fold_res ++ variant_map_res},
+              { lambdaBody = mkBody (bodyStms (lambdaBody lam)) (fold_res ++ variant_map_res),
                 lambdaReturnType = fold_ts ++ variant_map_ts
               }
 
@@ -474,7 +523,7 @@ removeUnusedPreLamResult _ pat aux (Screma w arrs (ScremaForm pre_lam scans reds
               (lambdaReturnType pre_lam)
           pre_lam' =
             pre_lam
-              { lambdaBody = (lambdaBody pre_lam) {bodyResult = pre_lam_new_res},
+              { lambdaBody = mkBody (bodyStms (lambdaBody pre_lam)) pre_lam_new_res,
                 lambdaReturnType = pre_lam_new_ts
               }
           post_lam' =
@@ -511,7 +560,7 @@ removeDuplicateMapOutput _ (Pat pes) aux (Screma w arrs form)
               let (ses', ts', pes') = unzip3 ses_ts_pes'
                   fun' =
                     fun
-                      { lambdaBody = (lambdaBody fun) {bodyResult = ses'},
+                      { lambdaBody = mkBody (bodyStms (lambdaBody fun)) ses',
                         lambdaReturnType = ts'
                       }
               auxing aux $ do
@@ -729,8 +778,11 @@ simplifyClosedFormReduce :: TopDownRuleOp (Wise SOACS)
 simplifyClosedFormReduce _ pat _ (Screma (Constant w) _ form)
   | Just nes <- concatMap redNeutral . fst <$> isRedomapSOAC form,
     zeroIsh w =
-      Simplify . forM_ (zip (patNames pat) nes) $ \(v, ne) ->
-        letBindNames [v] $ BasicOp $ SubExp ne
+      Simplify . forM_ (zip (patElems pat) nes) $ \(pe, ne) ->
+        letBindNames [patElemName pe] . BasicOp $
+          case patElemType pe of
+            Array {} -> Replicate mempty ne
+            _ -> SubExp ne
 simplifyClosedFormReduce vtable pat _ (Screma _ arrs form)
   | Just [Reduce _ red_fun nes] <- isReduceSOAC form =
       Simplify $ foldClosedForm (`ST.lookupExp` vtable) pat red_fun nes arrs
@@ -761,6 +813,11 @@ simplifyKnownIterationSOAC _ pat _ op
                     patElemType pe
           bindResult name (SubExpRes cs se) =
             certifying cs $ letBindNames [name] $ BasicOp $ SubExp se
+          bindRedResult pe (SubExpRes cs se) =
+            certifying cs . letBindNames [patElemName pe] . BasicOp $
+              case patElemType pe of
+                Array {} -> Replicate mempty se
+                _ -> SubExp se
 
       zipWithM_ bindMapParam (lambdaParams map_lam) arrs
       (to_scan, to_red, map_res) <-
@@ -769,7 +826,7 @@ simplifyKnownIterationSOAC _ pat _ op
       scan_res <- eLambda scan_lam $ map eSubExp $ scan_nes ++ map resSubExp to_scan
       red_res <- eLambda red_lam $ map eSubExp $ red_nes ++ map resSubExp to_red
 
-      zipWithM_ bindResult (patElemName <$> red_pes) red_res
+      zipWithM_ bindRedResult red_pes red_res
 
       let par_names = paramName <$> lambdaParams post_lam
       zipWithM_ bindResult par_names (scan_res <> map_res)

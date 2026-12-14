@@ -57,6 +57,7 @@ the `development blog <https://futhark-lang.org/blog.html>`_.
    man/futhark-ispc.rst
    man/futhark-literate.rst
    man/futhark-lsp.rst
+   man/futhark-metal.rst
    man/futhark-multicore.rst
    man/futhark-opencl.rst
    man/futhark-pkg.rst
@@ -68,4 +69,5 @@ the `development blog <https://futhark-lang.org/blog.html>`_.
    man/futhark-test.rst
    man/futhark-wasm-multicore.rst
    man/futhark-wasm.rst
+   man/futhark-webgpu.rst
    man/futhark.rst

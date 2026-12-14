@@ -28,13 +28,13 @@ import Data.Functor ((<&>))
 import Data.Map qualified as M
 import Data.Maybe (fromJust, fromMaybe)
 import Data.Text qualified as T
-import Futhark.AD.Derivatives (pdBinOp, pdBuiltin, pdUnOp)
+import Futhark.AD.Derivatives (pdBinOp, pdBuiltin, pdUnOp, piecewiseConstant)
 import Futhark.Analysis.PrimExp (PrimExp (..))
 import Language.Futhark.Core (VName (..), nameFromString, nameFromText)
 import Language.Futhark.Primitive
   ( BinOp (Add, FAdd, FMul, LogAnd, LogOr, Mul),
     CmpOp,
-    ConvOp,
+    ConvOp (FPToSI, SIToFP),
     Overflow (OverflowWrap),
     PrimType (Bool, FloatType, IntType),
     PrimValue (BoolValue),
@@ -176,6 +176,18 @@ evalPrimExp m (ConvOpExp op x) = do
 evalPrimExp m (FunExp fn p _) = do
   p' <- mapM (evalPrimExp m) p
   doOp' (OpFn fn) p'
+
+-- Converts between an integer and a floating-point type, and leaves
+-- any other value unchanged.  A builtin function may take an integer
+-- argument while returning a float (ldexp), and then a tangent or
+-- sensitivity must be converted between the argument type and the
+-- return type, as for a type conversion.
+convertNum :: PrimType -> ADValue -> ADMonad ADValue
+convertNum t v =
+  case (primValueType $ primitive v, t) of
+    (IntType from, FloatType to) -> doOp' (OpConv $ SIToFP from to) [v]
+    (FloatType from, IntType to) -> doOp' (OpConv $ FPToSI from to) [v]
+    _ -> pure v
 
 -- Returns a list of PrimExps calculating the partial
 -- derivative of each operands of a given operation
@@ -383,10 +395,16 @@ deriveTape' tp@(TapeOp _ p uid _) s =
 
               -- Calculate the new sensitivities
               s''' <- case op' of
+                OpConv op''
+                  | piecewiseConstant op'' ->
+                      pure [Constant $ blankPrimValue $ fst $ convOpType op'']
                 OpConv op'' ->
                   -- In case of type conversion, simply convert the sensitivity
                   sequence [doOp' (OpConv $ flipConvOp op'') [s'']]
-                _ -> calculatePDs op' (map tapePrimal p') >>= mapM (mul s'')
+                _ ->
+                  calculatePDs op' (map tapePrimal p')
+                    >>= mapM (mul s'')
+                    >>= zipWithM (convertNum . primValueType . primitive . tapePrimal) p'
 
               -- Propagate the new sensitivities
               foldlM
@@ -416,6 +434,9 @@ data JVPValue = JVPValue ADValue ADValue
 jvpHandleOp :: Op -> [Either ADValue JVPValue] -> ADMonad ADValue
 jvpHandleOp op p = do
   case op of
+    OpConv cop
+      | piecewiseConstant cop ->
+          pure $ Constant $ blankPrimValue op_t
     OpConv _ ->
       -- In case of type conversion, simply convert
       -- the old tangent
@@ -423,7 +444,7 @@ jvpHandleOp op p = do
     _ -> do
       -- Calculate the new tangent using the chain rule
       pds <- calculatePDs op $ map primal' p
-      vs <- zipWithM mul pds $ map tangent p
+      vs <- zipWithM mul pds =<< mapM (convertNum op_t . tangent) p
       foldM add (Constant $ blankPrimValue op_t) vs
   where
     op_t = opReturnType op

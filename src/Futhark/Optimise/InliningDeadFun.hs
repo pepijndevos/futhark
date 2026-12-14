@@ -63,33 +63,47 @@ inlineFunctions simplify_rate cg what_should_be_inlined prog = do
       funs = progFuns prog
       vtable = ST.fromScope (addScopeWisdom (scopeOf consts))
 
-  (consts', funs') <- recurse (1, vtable) (consts, funs) what_should_be_inlined
+  (consts', funs') <-
+    recurse (1, vtable) (consts, funs) (breakCycles what_should_be_inlined) mempty
   pure $ prog {progConsts = consts', progFuns = funs'}
   where
     fdmap fds = M.fromList $ zip (map funDefName fds) fds
 
     noCallsTo which from = S.null $ allCalledBy from cg `S.intersection` which
+    someCallsTo which from = not $ noCallsTo which from
 
-    recurse (i, vtable) (consts, funs) to_inline = do
-      let (to_inline_now, to_inline_later) =
-            S.partition (noCallsTo to_inline) to_inline
-          (dont_inline_in, to_inline_in) =
-            partition (noCallsTo to_inline_now . funDefName) funs
-
-      if null to_inline_now
-        then
-          -- Everything left calls something else we want to inline, so there is
-          -- a cycle in the call graph. Break the cycle by dropping any function
-          -- with more than one call site.
+    -- Remove functions from the set until no cycles remain among them. When
+    -- every remaining function calls another one in the set, there is a cycle,
+    -- which we break by dropping any function with more than one call site.
+    breakCycles to_inline
+      | S.null to_inline = mempty
+      | S.null to_inline_now =
           let to_inline' = to_inline `S.intersection` calledOnce cg
            in if to_inline' == to_inline
-                then pure (consts, funs)
-                else recurse (i, vtable) (consts, funs) to_inline'
+                then mempty
+                else breakCycles to_inline'
+      | otherwise = to_inline_now <> breakCycles to_inline_later
+      where
+        (to_inline_now, to_inline_later) =
+          S.partition (noCallsTo to_inline) to_inline
+
+    -- A function is inlined into once all the functions it calls that are to
+    -- be inlined are done, such that it is simplified only once.  This relies
+    -- on there being no cycles among the functions to be inlined.
+    recurse (i, vtable) (consts, funs) to_inline done = do
+      let (to_inline_now, to_inline_later) =
+            S.partition (noCallsTo to_inline) to_inline
+          ready f = someCallsTo to_inline_now f && noCallsTo to_inline_later f
+          (to_inline_in, dont_inline_in) = partition (ready . funDefName) funs
+
+      if null to_inline_now
+        then pure (consts, funs)
         else do
           let inlinemap =
-                fdmap $ filter ((`S.member` to_inline_now) . funDefName) dont_inline_in
+                done <> fdmap (filter ((`S.member` to_inline_now) . funDefName) dont_inline_in)
           (vtable', consts') <-
             if any (`calledByConsts` cg) to_inline_now
+              && not (any (`calledByConsts` cg) to_inline_later)
               then do
                 consts' <-
                   simplifyConsts . performCSEOnStms
@@ -113,6 +127,7 @@ inlineFunctions simplify_rate cg what_should_be_inlined prog = do
             (i + 1, vtable')
             (consts', dont_inline_in <> to_inline_in')
             to_inline_later
+            inlinemap
 
 calledOnce :: CallGraph -> S.Set Name
 calledOnce =
@@ -144,7 +159,7 @@ directlyCalledInSOACs = flip execState mempty . mapM_ (onStm Nothing) . progStms
     onExp (Just u) (Apply fname _ _ _) = modify $ M.insertWith max fname u
     onExp Nothing Apply {} = pure ()
     onExp u e = walkExpM (walker u) e
-    onSOAC u soac = void $ traverseSOACStms (const (traverse (onStm u'))) soac
+    onSOAC u soac = void $ traverseSOACBodies (\_ body -> body <$ traverse (onStm u') (bodyStms body)) soac
       where
         u' = max u $ Just $ usage soac
     usage JVP {} = InAD
@@ -294,7 +309,9 @@ inlineInBody fdmap = onBody
     inliner =
       (identityMapper @SOACS)
         { mapOnBody = const onBody,
-          mapOnOp = traverseOpStms $ \_ -> inline . stmsToList
+          mapOnOp = traverseOpBodies $ \_ body -> do
+            stms <- inline $ stmsToList $ bodyStms body
+            pure body {bodyStms = stms}
         }
 
 traceLocs :: Provenance -> StmAux () -> StmAux ()
@@ -357,7 +374,7 @@ addLocations attrs caller_safety p = fmap onStm
 
 -- | Remove functions not ultimately called from an entry point or a
 -- constant.
-removeDeadFunctionsF :: (TraverseOpStms rep) => Prog rep -> Prog rep
+removeDeadFunctionsF :: (TraverseOpBodies rep) => Prog rep -> Prog rep
 removeDeadFunctionsF prog =
   let cg = buildCallGraph prog
       live_funs = filter ((`isFunInCallGraph` cg) . funDefName) $ progFuns prog
@@ -385,7 +402,7 @@ inlineConservatively =
 
 -- | @removeDeadFunctions prog@ removes the functions that are unreachable from
 -- the main function from the program.
-removeDeadFunctions :: (TraverseOpStms rep) => Pass rep rep
+removeDeadFunctions :: (TraverseOpBodies rep) => Pass rep rep
 removeDeadFunctions =
   Pass
     { passName = "Remove dead functions",

@@ -29,6 +29,11 @@ yParams scan =
 -- types, and map parameter types, compute the largest available chunk
 -- size given the parameters for which we want chunking and the
 -- available resources.
+--
+-- The chunk size is always odd. The inputs and outputs are transposed
+-- through shared memory, where each thread accesses its chunk with a
+-- stride of the chunk size. With an even chunk size, and particularly
+-- a power of two, these accesses suffer from bank conflicts.
 getScanChunkSize :: [Type] -> Imp.KernelConstExp
 getScanChunkSize types =
   let max_tblock_size = Imp.SizeMaxConst SizeThreadBlock
@@ -45,7 +50,8 @@ getScanChunkSize types =
 
       mem_constraint = max k_mem sum_sizes `quot` max_size
       reg_constraint = (k_reg - 1 - sum_sizes') `quot` (2 * sum_sizes')
-   in untyped $ sMax64 1 $ sMin64 mem_constraint reg_constraint
+      chunk = sMax64 1 $ sMin64 mem_constraint reg_constraint
+   in untyped $ chunk - (1 - chunk `rem` 2)
 
 createLocalArrays ::
   Count BlockSize SubExp ->
@@ -130,14 +136,17 @@ statusX = 0
 statusA = 1
 statusP = 2
 
+-- | Scan the look-back window held in the given flag and value arrays, using
+-- the first 32 threads, which form a single warp. Basically a kind of segmented
+-- scan, optimised for only the cases handled by single pass scan (in
+-- particular, no array operands).
 inBlockScanLookback ::
   KernelConstants ->
-  Imp.TExp Int64 ->
   VName ->
   [VName] ->
   Lambda GPUMem ->
   InKernelGen ()
-inBlockScanLookback constants arrs_full_size flag_arr arrs scan_lam = everythingVolatile $ do
+inBlockScanLookback constants flag_arr arrs scan_lam = do
   flg_x :: TV Int8 <- dPrim "flg_x"
   flg_y :: TV Int8 <- dPrim "flg_y"
   let flg_param_x = Param mempty (tvVar flg_x) (MemPrim p_int8)
@@ -149,43 +158,26 @@ inBlockScanLookback constants arrs_full_size flag_arr arrs scan_lam = everything
   dLParams (lambdaParams scan_lam)
 
   skip_threads <- dPrim "skip_threads"
-  let in_block_thread_active =
-        tvExp skip_threads .<=. in_block_id
-      actual_params = lambdaParams scan_lam
+  let thread_active = tvExp skip_threads .<=. ltid32
       (x_params, y_params) =
-        splitAt (length actual_params `div` 2) actual_params
+        splitAt (length (lambdaParams scan_lam) `div` 2) $ lambdaParams scan_lam
       y_to_x =
-        forM_ (zip x_params y_params) $ \(x, y) ->
-          when (primType (paramType x)) $
-            copyDWIM (paramName x) [] (Var (paramName y)) []
-      y_to_x_flg =
-        copyDWIM (tvVar flg_x) [] (Var (tvVar flg_y)) []
-
-  -- Set initial y values
-  sComment "read input for in-block scan" $ do
-    zipWithM_ readInitial (flg_param_y : y_params) (flag_arr : arrs)
-    -- Since the final result is expected to be in x_params, we may
-    -- need to copy it there for the first thread in the block.
-    sWhen (in_block_id .==. 0) $ do
-      y_to_x
-      y_to_x_flg
-
-  when array_scan barrier
-
-  let op_to_x = do
+        forM_ (zip (flg_param_x : x_params) (flg_param_y : y_params)) $ \(x, y) ->
+          copyDWIM (paramName x) [] (Var (paramName y)) []
+      op_to_x =
         sIf
           (flg_y_exp .==. statusP_e .||. flg_y_exp .==. statusX_e)
-          ( do
-              y_to_x_flg
-              y_to_x
-          )
+          y_to_x
           (compileBody' x_params $ lambdaBody scan_lam)
 
-  sComment "in-block scan (hopefully no barriers needed)" $ do
+  sComment "read input for warp scan" $
+    zipWithM_ readInitial (flg_param_y : y_params) (flag_arr : arrs)
+
+  sComment "warp scan" $ do
     skip_threads <-- 1
 
-    sWhile (tvExp skip_threads .<. block_size) $ do
-      sWhen in_block_thread_active $ do
+    sWhile (tvExp skip_threads .<. warp_size) $ do
+      warpLocal . sWhen thread_active $ do
         sComment "read operands" $
           zipWithM_
             (readParam (sExt64 $ tvExp skip_threads))
@@ -193,44 +185,29 @@ inBlockScanLookback constants arrs_full_size flag_arr arrs scan_lam = everything
             (flag_arr : arrs)
         sComment "perform operation" op_to_x
 
-        sComment "write result" $
-          sequence_ $
-            zipWith3
-              writeResult
-              (flg_param_x : x_params)
-              (flg_param_y : y_params)
-              (flag_arr : arrs)
+      warpLocal . sWhen thread_active . sComment "write result" $
+        sequence_ $
+          zipWith3
+            writeResult
+            (flg_param_x : x_params)
+            (flg_param_y : y_params)
+            (flag_arr : arrs)
 
       skip_threads <-- tvExp skip_threads * 2
   where
     p_int8 = IntType Int8
-    block_size = 32
-    block_id = ltid32 `quot` block_size
-    in_block_id = ltid32 - block_id * block_size
+    warp_size = 32
     ltid32 = kernelLocalThreadId constants
     ltid = sExt64 ltid32
-    gtid = sExt64 $ kernelGlobalThreadId constants
-    array_scan = not $ all primType $ lambdaReturnType scan_lam
-    barrier
-      | array_scan =
-          sOp $ Imp.Barrier Imp.FenceGlobal
-      | otherwise =
-          sOp $ Imp.Barrier Imp.FenceLocal
 
-    readInitial p arr
-      | primType $ paramType p =
-          copyDWIMFix (paramName p) [] (Var arr) [ltid]
-      | otherwise =
-          copyDWIMFix (paramName p) [] (Var arr) [gtid]
-    readParam behind p arr
-      | primType $ paramType p =
-          copyDWIMFix (paramName p) [] (Var arr) [ltid - behind]
-      | otherwise =
-          copyDWIMFix (paramName p) [] (Var arr) [gtid - behind + arrs_full_size]
+    readInitial p arr =
+      copyDWIMFix (paramName p) [] (Var arr) [ltid]
+
+    readParam behind p arr =
+      copyDWIMFix (paramName p) [] (Var arr) [ltid - behind]
 
     writeResult x y arr = do
-      when (isPrimParam x) $
-        copyDWIMFix arr [ltid] (Var $ paramName x) []
+      copyDWIMFix arr [ltid] (Var $ paramName x) []
       copyDWIM (paramName y) [] (Var $ paramName x) []
 
 -- | Calculate the number of u64 words needed to store n bits
@@ -365,9 +342,6 @@ compileSegScan pat lvl space ts scan_op map_kbody post_op = do
     tvSize <$> dPrimV "num_virt_blocks" (n `ceilDiv` (tblock_size_e * chunk))
   let num_virt_blocks_e = pe64 num_virt_blocks
 
-  num_virt_threads <-
-    dPrimVE "num_virt_threads" $ num_virt_blocks_e * tblock_size_e
-
   let (gtids, dims) = unzip $ unSegSpace space
       dims' = map pe64 dims
       segmented = length dims' > 1
@@ -386,7 +360,8 @@ compileSegScan pat lvl space ts scan_op map_kbody post_op = do
           <$> sAllocArray "aggregates" ty (Shape [num_virt_blocks]) (Space "device")
           <*> sAllocArray "incprefixes" ty (Shape [num_virt_blocks]) (Space "device")
 
-  global_id <- genZeroes "global_dynid" 1
+  -- The first counter hands out the dynamic IDs.
+  global_id <- bookkeepingArray Imp.BookkeepingCounters
 
   let attrs' =
         attrs
@@ -549,7 +524,16 @@ compileSegScan pat lvl space ts scan_op map_kbody post_op = do
 
           sIf (virt_tid .<. n) in_bounds out_of_bounds
 
-      sOp $ Imp.ErrorSync Imp.FenceLocal
+      -- See Note [Failures in single-pass scan].
+      publish_on_failure <- collect . sWhen (ltid32 .==. 0) $ do
+        everythingVolatile $
+          forM_ (zip incprefixArrays scanop_nes) $ \(incprefixArray, ne) ->
+            copyDWIMFix incprefixArray [tvExp dyn_id] ne []
+        sOp global_fence
+        everythingVolatile $
+          copyDWIMFix statusFlags [tvExp dyn_id] (intConst Int8 statusP) []
+      sOp $ Imp.ErrorSync Imp.FenceLocal publish_on_failure
+
       sComment "Transpose scan inputs" $ do
         forM_ (zip transposedArrays scan_private_chunks) $ \(trans, priv) -> do
           sFor "i" chunk $ \i -> do
@@ -605,11 +589,11 @@ compileSegScan pat lvl space ts scan_op map_kbody post_op = do
         blockScan
           crossesSegment
           tblock_size_e
-          num_virt_threads
+          tblock_size_e
           scan_op1
           prefixArrays
 
-        sOp $ Imp.ErrorSync Imp.FenceLocal
+        sOp $ Imp.ErrorSync Imp.FenceLocal mempty
 
         let firstThread acc prefixes =
               copyDWIMFix (tvVar acc) [] (Var prefixes) [sExt64 tblock_size_e - 1]
@@ -639,7 +623,7 @@ compileSegScan pat lvl space ts scan_op map_kbody post_op = do
 
         let warp_size = kernelWaveSize constants
         sWhen (bNot blockNewSgm .&&. ltid32 .<. warp_size) $ do
-          sWhen (ltid32 .==. 0) $ do
+          warpLocal . sWhen (ltid32 .==. 0) $ do
             sIf
               (not_segmented_e .||. boundary .==. sExt32 (tblock_size_e * chunk))
               ( do
@@ -661,10 +645,9 @@ compileSegScan pat lvl space ts scan_op map_kbody post_op = do
             everythingVolatile $
               copyDWIMFix warpscan [0] (Var statusFlags) [tvExp dyn_id - 1]
           -- sWhen
-          sOp local_fence
 
           status :: TV Int8 <- dPrim "status"
-          copyDWIMFix (tvVar status) [] (Var warpscan) [0]
+          warpLocal $ copyDWIMFix (tvVar status) [] (Var warpscan) [0]
 
           sIf
             (tvExp status .==. statusP)
@@ -708,25 +691,27 @@ compileSegScan pat lvl space ts scan_op map_kbody post_op = do
                   -- end sIf
                   -- end sWhen
 
-                  forM_ (zip exchanges aggrs) $ \(exchange, aggr) ->
-                    copyDWIMFix exchange [ltid] (tvSize aggr) []
-                  copyDWIMFix warpscan [ltid] (tvSize flag) []
+                  warpLocal $ do
+                    forM_ (zip exchanges aggrs) $ \(exchange, aggr) ->
+                      copyDWIMFix exchange [ltid] (tvSize aggr) []
+                    copyDWIMFix warpscan [ltid] (tvSize flag) []
 
                   -- execute warp-parallel reduction but only if the last read flag in not STATUS_P
-                  copyDWIMFix (tvVar flag) [] (Var warpscan) [sExt64 warp_size - 1]
+                  warpLocal $
+                    copyDWIMFix (tvVar flag) [] (Var warpscan) [sExt64 warp_size - 1]
                   sWhen (tvExp flag .<. statusP) $ do
                     lam' <- renameLambda scan_op1
                     inBlockScanLookback
                       constants
-                      num_virt_threads
                       warpscan
                       exchanges
                       lam'
 
                   -- all threads of the warp read the result of reduction
-                  copyDWIMFix (tvVar flag) [] (Var warpscan) [sExt64 warp_size - 1]
-                  forM_ (zip aggrs exchanges) $ \(aggr, exchange) ->
-                    copyDWIMFix (tvVar aggr) [] (Var exchange) [sExt64 warp_size - 1]
+                  warpLocal $ do
+                    copyDWIMFix (tvVar flag) [] (Var warpscan) [sExt64 warp_size - 1]
+                    forM_ (zip aggrs exchanges) $ \(aggr, exchange) ->
+                      copyDWIMFix (tvVar aggr) [] (Var exchange) [sExt64 warp_size - 1]
                   -- update read offset
                   sIf
                     (tvExp flag .==. statusP)
@@ -838,7 +823,7 @@ compileSegScan pat lvl space ts scan_op map_kbody post_op = do
                 lambdaParams $
                   segPostOpLambda post_op
 
-      sComment "Compute post op and write to global memory." $ do
+      sComment "Compute post op and write to global memory." $
         sFor "i" chunk $ \i -> do
           flat_idx <- dPrimVE "flat_idx" $ thd_offset + i * tblock_size_e
           sWhen (flat_idx .<. n) $ do
@@ -875,5 +860,28 @@ compileSegScan pat lvl space ts scan_op map_kbody post_op = do
                       then pure ()
                       else copyDWIMFix (patElemName pe) (map le64 gtids) subexp []
 
-      sOp local_barrier
+      -- The block has published its prefix, so it may stop here.
+      sOp $ Imp.ErrorSync Imp.FenceLocal mempty
 {-# NOINLINE compileSegScan #-}
+
+-- Note [Failures in single-pass scan]
+--
+-- Normally, when a thread fails, its whole thread block stops at the next
+-- 'Imp.ErrorSync'. The single-pass scan cannot allow that before the block has
+-- published its prefix, as each block waits in the lookback for the status
+-- flags of the blocks with smaller dynamic IDs, so a block that stops before
+-- publishing its flag leaves every later block waiting forever. Stopping after
+-- publishing is fine, no block waits for the larger dynamic IDs that are then
+-- skipped. The block that fetches the last ID normally resets the dynamic ID
+-- counter, so after a failure the counter may be left nonzero. This is
+-- harmless, as the runtime system resets the bookkeeping buffers when it
+-- reports the failure.
+--
+-- The only failures before publishing are in the segop body (the "map part"),
+-- as 'canBeSinglePass' checks that the scan operator cannot fail. The
+-- 'Imp.ErrorSync' after the map therefore has a handler that publishes the
+-- neutral element as the block's inclusive prefix before the block stops. The
+-- later blocks then compute meaningless results, but as the failure is recorded
+-- globally, the results are never used. Failures in the post op reach the
+-- 'Imp.ErrorSync' at the end of the virtual block, after the prefix has been
+-- published.

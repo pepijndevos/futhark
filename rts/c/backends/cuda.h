@@ -200,6 +200,8 @@ struct futhark_context {
   lock_t lock;
   char *error;
   lock_t error_lock;
+  lock_t mem_lock; // Protects the memory usage statistics.
+  lock_t log_lock; // Protect logging stream.
   FILE *log;
   struct constants *constants;
   struct free_list free_list;
@@ -214,6 +216,8 @@ struct futhark_context {
   CUdeviceptr global_failure_args;
   // True if a potentially failing kernel has been enqueued.
   int32_t failure_is_an_option;
+  CUdeviceptr bookkeeping_counters;
+  CUdeviceptr bookkeeping_locks;
   int total_runs;
   long int total_runtime;
   int64_t peak_mem_usage_device;
@@ -699,7 +703,8 @@ static struct cuda_event* cuda_event_new(struct futhark_context* ctx) {
   }
 }
 
-static int cuda_event_report(struct str_builder* sb, struct cuda_event* e) {
+static int cuda_event_report(struct str_builder* sb, void* p) {
+  struct cuda_event* e = (struct cuda_event*)p;
   float ms;
   CUresult err;
   if ((err = cuEventElapsedTime(&ms, e->start, e->end)) != CUDA_SUCCESS) {
@@ -719,6 +724,16 @@ static int cuda_event_report(struct str_builder* sb, struct cuda_event* e) {
 
   free(e);
 
+  return 0;
+}
+
+static int zero_bookkeeping(struct futhark_context* ctx) {
+  CUDA_SUCCEED_OR_RETURN(cuMemsetD8Async(ctx->bookkeeping_counters, 0,
+                                         sizeof(int32_t)*bookkeeping_counters_size,
+                                         ctx->stream));
+  CUDA_SUCCEED_OR_RETURN(cuMemsetD8Async(ctx->bookkeeping_locks, 0,
+                                         sizeof(int32_t)*bookkeeping_locks_size,
+                                         ctx->stream));
   return 0;
 }
 
@@ -742,6 +757,11 @@ int futhark_context_sync(struct futhark_context* ctx) {
                              cuMemcpyHtoD(ctx->global_failure,
                                           &no_failure,
                                           sizeof(int32_t)));
+
+      // The failing kernel may have left the bookkeeping buffers nonzero.
+      if (zero_bookkeeping(ctx) != 0) {
+        return 1;
+      }
 
       int64_t args[max_failure_args+1];
       CUDA_SUCCEED_OR_RETURN(
@@ -854,6 +874,12 @@ int backend_context_setup(struct futhark_context* ctx) {
   // The +1 is to avoid zero-byte allocations.
   CUDA_SUCCEED_FATAL(cuMemAlloc(&ctx->global_failure_args, sizeof(int64_t)*(max_failure_args+1)));
 
+  CUDA_SUCCEED_FATAL(cuMemAlloc(&ctx->bookkeeping_counters, sizeof(int32_t)*bookkeeping_counters_size));
+  CUDA_SUCCEED_FATAL(cuMemAlloc(&ctx->bookkeeping_locks, sizeof(int32_t)*bookkeeping_locks_size));
+  if (zero_bookkeeping(ctx) != 0) {
+    return 1;
+  }
+
   if ((ctx->kernels = init_builtin_kernels(ctx)) == NULL) {
     return 1;
   }
@@ -866,7 +892,11 @@ void backend_context_teardown(struct futhark_context* ctx) {
     free_builtin_kernels(ctx, ctx->kernels);
     cuMemFree(ctx->global_failure);
     cuMemFree(ctx->global_failure_args);
-    CUDA_SUCCEED_FATAL(gpu_free_all(ctx));
+    cuMemFree(ctx->bookkeeping_counters);
+    cuMemFree(ctx->bookkeeping_locks);
+    if (gpu_free_all(ctx) != FUTHARK_SUCCESS) {
+      futhark_panic(-1, "Failed to free GPU memory:\n%s", ctx->error);
+    }
     CUDA_SUCCEED_FATAL(cuStreamDestroy(ctx->stream));
     CUDA_SUCCEED_FATAL(cuModuleUnload(ctx->module));
     if (ctx->cfg->use_primary_context) {
@@ -892,10 +922,15 @@ static void gpu_create_kernel(struct futhark_context *ctx,
     fprintf(ctx->log, "Creating kernel %s.\n", name);
   }
   CUDA_SUCCEED_FATAL(cuModuleGetFunction(kernel, ctx->module, name));
+
+  int kernel_static_shared_memory;
+  CUDA_SUCCEED_FATAL(cuFuncGetAttribute(&kernel_static_shared_memory,
+                                        CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+                                        *kernel));
   // Unless the below is set, the kernel is limited to 48KiB of memory.
   CUDA_SUCCEED_FATAL(cuFuncSetAttribute(*kernel,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        ctx->max_shared_memory));
+                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        ctx->max_shared_memory - kernel_static_shared_memory));
 }
 
 static void gpu_free_kernel(struct futhark_context *ctx,
@@ -915,7 +950,7 @@ static int gpu_scalar_to_device(struct futhark_context* ctx,
               provenance,
               NULL,
               event,
-              (event_report_fn)cuda_event_report);
+              cuda_event_report);
     CUDA_SUCCEED_FATAL(cuEventRecord(event->start, ctx->stream));
   }
   CUDA_SUCCEED_OR_RETURN(cuMemcpyHtoD(dst + offset, src, size));
@@ -936,7 +971,7 @@ static int gpu_scalar_from_device(struct futhark_context* ctx,
               provenance,
               NULL,
               event,
-              (event_report_fn)cuda_event_report);
+              cuda_event_report);
     CUDA_SUCCEED_FATAL(cuEventRecord(event->start, ctx->stream));
   }
   CUDA_SUCCEED_OR_RETURN(cuMemcpyDtoH(dst, src + offset, size));
@@ -958,7 +993,7 @@ static int gpu_memcpy(struct futhark_context* ctx,
               provenance,
               NULL,
               event,
-              (event_report_fn)cuda_event_report);
+              cuda_event_report);
     CUDA_SUCCEED_FATAL(cuEventRecord(event->start, ctx->stream));
   }
   CUDA_SUCCEED_OR_RETURN(cuMemcpyAsync(dst+dst_offset, src+src_offset, nbytes, ctx->stream));
@@ -982,7 +1017,7 @@ static int memcpy_host2gpu(struct futhark_context* ctx,
                 provenance,
                 NULL,
                 event,
-                (event_report_fn)cuda_event_report);
+                cuda_event_report);
       CUDA_SUCCEED_FATAL(cuEventRecord(event->start, ctx->stream));
     }
     if (sync) {
@@ -1013,7 +1048,7 @@ static int memcpy_gpu2host(struct futhark_context* ctx,
                 provenance,
                 NULL,
                 event,
-                (event_report_fn)cuda_event_report);
+                cuda_event_report);
       CUDA_SUCCEED_FATAL(cuEventRecord(event->start, ctx->stream));
     }
     if (sync) {
@@ -1073,7 +1108,7 @@ static int gpu_launch_kernel(struct futhark_context* ctx,
               provenance,
               kvs,
               event,
-              (event_report_fn)cuda_event_report);
+              cuda_event_report);
   }
 
   CUDA_SUCCEED_OR_RETURN

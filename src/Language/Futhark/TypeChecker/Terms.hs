@@ -60,18 +60,6 @@ import Language.Futhark.TypeChecker.Types
 import Language.Futhark.TypeChecker.Unify
 import Prelude hiding (mod)
 
-hasBinding :: Exp -> Bool
-hasBinding Lambda {} = True
-hasBinding (AppExp LetPat {} _) = True
-hasBinding (AppExp LetFun {} _) = True
-hasBinding (AppExp Loop {} _) = True
-hasBinding (AppExp LetWith {} _) = True
-hasBinding (AppExp Match {} _) = True
-hasBinding e = isNothing $ astMap m e
-  where
-    m =
-      identityMapper {mapOnExp = \e' -> if hasBinding e' then Nothing else Just e'}
-
 --- Basic checking
 
 -- | Determine if the two types are identical, ignoring annotations.
@@ -90,7 +78,7 @@ unifyBranches loc e1 e2 = do
   unifyBranchTypes loc e1_t e2_t
 
 sliceShape ::
-  Maybe (SrcLoc, Rigidity) ->
+  (SrcLoc, Rigidity) ->
   [DimIndex] ->
   TypeBase Size o ->
   TermTypeM (TypeBase Size o, [VName])
@@ -106,24 +94,20 @@ sliceShape r slice t@(Array o (Shape orig_dims) et) =
     -- ceremony; see e.g. tests/inplace5.fut.
     isRigid Rigid {} = True
     isRigid _ = False
-    refine_sizes = maybe False (isRigid . snd) r
+    refine_sizes = isRigid $ snd r
 
     sliceSize orig_d i j stride =
       case r of
-        Just (loc, Rigid _) -> do
+        (loc, Rigid _) -> do
           (d, ext) <-
             lift . extSize loc $
               SourceSlice orig_d' (bareExp <$> i) (bareExp <$> j) (bareExp <$> stride)
           modify (maybeToList ext ++)
           pure d
-        Just (loc, Nonrigid) ->
+        (loc, Nonrigid) ->
           lift $
             flip sizeFromName loc . qualName
               <$> newFlexibleDim (mkUsage loc "size of slice") "slice_dim"
-        Nothing -> do
-          v <- lift $ newID "slice_anydim"
-          modify (v :)
-          pure $ sizeFromName (qualName v) mempty
       where
         -- The original size does not matter if the slice is fully specified.
         orig_d'
@@ -652,7 +636,7 @@ checkExp (AppExp (Index e slice loc) _) = do
   e' <- checkExp e
   -- XXX, the RigidSlice here will be overridden in sliceShape with a proper value.
   (t', retext) <-
-    sliceShape (Just (loc, Rigid (RigidSlice Nothing ""))) slice'
+    sliceShape (loc, Rigid (RigidSlice Nothing "")) slice'
       =<< expTypeFully e'
 
   pure $ AppExp (Index e' slice' loc) (Info $ AppRes t' retext)
@@ -660,34 +644,24 @@ checkExp (Assert e1 e2 _ loc) = do
   e1' <- checkExp e1
   e2' <- checkExp e2
   pure $ Assert e1' e2' (Info (prettyText e1)) loc
-checkExp (Lambda params body rettype_te (Info (RetType _ rt)) loc) = do
+checkExp (Lambda params body rettype_te _ loc) = do
   (params', body', rettype', RetType dims ty) <-
     incLevel . bindingParams [] params $ \params' -> do
-      -- The sizes of the return type are absorbable, as a lambda
-      -- returns whatever type the context requires. See Note [Size
-      -- Inference].
-      rt' <- replaceTyVarsAbsorbable loc rt
-      rettype_checked <- traverse checkTypeExpNonrigid rettype_te
-      declared_rettype <-
-        case rettype_checked of
-          Just (_, st, _) -> do
-            unify (mkUsage body "lambda return type ascription") (toStruct rt') (toStruct st)
-            pure $ Just st
-          Nothing -> pure Nothing
-      (body', body_t) <- checkFunBody params' body declared_rettype loc
-
-      unify (mkUsage body "inferred return type") (toStruct rt') body_t
+      rettype_checked <- traverse checkRetDecl rettype_te
+      (body', body_t) <-
+        checkFunBody params' body ((\(_, x, _) -> x) <$> rettype_checked) loc
 
       params'' <- mapM updateTypes params'
 
-      -- A lambda has no let-generalisation to decide where its
-      -- existential sizes go, so we infer them here - also for a
-      -- declared return type, whose quantified sizes may by now have
-      -- been solved to unknown sizes.
-      rettype_st <-
-        inferReturnSizes params'' =<< case rettype_checked of
-          Just (_, ret, _) -> normTypeFully ret
-          Nothing -> pure $ toRes Nonfresh body_t
+      -- A lambda has no let-generalisation to decide where its existential
+      -- sizes go, so we infer them here - also for a declared return type,
+      -- whose anonymous sizes may by now have been solved to unknown sizes.
+      rettype_st <- case rettype_checked of
+        Just (_, RetType ext ret, _) -> do
+          RetType ext' ret' <- inferReturnSizes params'' =<< normTypeFully ret
+          pure $ RetType (ext <> ext') ret'
+        Nothing ->
+          inferReturnSizes params'' $ toRes Nonfresh body_t
 
       pure (params'', body', (\(te, _, _) -> te) <$> rettype_checked, rettype_st)
 
@@ -802,7 +776,9 @@ checkExp (UpdateSection steps (Info ft) loc) = do
                   <> prettyString t'
         UpdateStepSlice slice -> do
           slice' <- checkSlice slice
-          (t', retext) <- sliceShape Nothing slice' =<< normTypeFully t
+          (t', retext) <-
+            sliceShape (loc, Rigid (RigidSlice Nothing "")) slice'
+              =<< normTypeFully t
           (rest', target_t, retext_rest) <- checkSectionSteps t' rest
           pure (UpdateStepSlice slice' : rest', target_t, retext <> retext_rest)
 checkExp (AppExp (Loop _ mergepat loopinit form loopbody loc) _) = do
@@ -847,14 +823,14 @@ checkCase ::
   CaseBase Info VName ->
   TermTypeM (CaseBase Info VName, StructType, [VName])
 checkCase mt (CasePat p e loc) =
-  bindingPat [] p mt $ \p' -> do
-    e' <- checkExp e
+  incLevel . bindingPat [] p mt $ \p' -> do
+    e' <- incLevel $ checkExp e
     e_t <- expTypeFully e'
     (e_t', retext) <- unscopeType loc (patNames p') e_t
     pure (CasePat (fmap toStruct p') e' loc, e_t', retext)
 
 updateFieldPath ::
-  (Pretty a, Located a) =>
+  (Located a) =>
   a ->
   [Name] ->
   StructType ->
@@ -873,11 +849,8 @@ updateFieldPath src all_fs ve_t = recurse [] all_fs
       | Just f_t <- M.lookup f m = do
           f_t' <- recurse (seen ++ [f]) fs f_t
           pure $ Scalar $ Record $ M.insert f f_t' m
-    recurse _ _ _ =
-      typeError (locOf src) mempty . withIndexLink "record-type-not-known" $
-        "Full type of"
-          </> indent 2 (pretty src)
-          </> textwrap " is not known at this point.  Add a type annotation to the original record to disambiguate."
+    recurse _ fs t =
+      error $ "updateFieldPath: " <> prettyString t <> " has no field path " <> show fs
 
 checkUpdateSteps ::
   SrcLoc ->
@@ -890,7 +863,7 @@ checkUpdateSteps loc t (step : rest) =
   case step of
     UpdateStepSlice slice -> do
       slice' <- checkSlice slice
-      (elem_t, _) <- sliceShape (Just (loc, Nonrigid)) slice' =<< normTypeFully t
+      (elem_t, _) <- sliceShape (loc, Nonrigid) slice' =<< normTypeFully t
       (rest', target_t) <- checkUpdateSteps loc elem_t rest
       pure (UpdateStepSlice slice' : rest', target_t)
     UpdateStepField f -> do
@@ -980,6 +953,20 @@ dimUses = flip execState mempty . traverseDims f
       where
         fv = freeInExp e `freeWithout` bound
 
+-- | Whether any of these sizes occurs free in a parameter type of a
+-- function type, but not in the immediate type. Such a size cannot be
+-- bound by any part of the type.
+onlyInParams :: Names -> TypeBase Size o -> Bool
+onlyInParams vs t = any (`S.member` vs) (params `S.difference` produced)
+  where
+    (produced, params) = dimUses t
+
+existentialParamError :: (Located loc) => loc -> Doc () -> TermTypeM a
+existentialParamError loc problem =
+  typeError loc mempty . withIndexLink "existential-param-ret" $
+    problem
+      </> textwrap "This is usually because a higher-order function is used with functional arguments that return existential sizes or locally named sizes, which are then used as parameters of other function arguments."
+
 checkApply ::
   SrcLoc ->
   ApplyOp ->
@@ -1016,14 +1003,10 @@ checkApply loc (fname, _) (Scalar (Arrow _ pname _ tp1 tp2)) argexp = do
     let ext' = ext <> inst_ext
 
     -- Check whether this would produce an impossible return type.
-    let (tp2_produced_dims, tp2_paramdims) = dimUses tp2'
-        problematic = S.fromList ext' <> boundInsideType argtype'
-        problem = any (`S.member` problematic) (tp2_paramdims `S.difference` tp2_produced_dims)
-    when (not (S.null problematic) && problem) $ do
-      typeError loc mempty . withIndexLink "existential-param-ret" $
+    when (onlyInParams (S.fromList ext' <> boundInsideType argtype') tp2') $
+      existentialParamError loc $
         "Existential size would appear in function parameter of return type:"
           </> indent 2 (pretty (RetType ext' tp2'))
-          </> textwrap "This is usually because a higher-order function is used with functional arguments that return existential sizes or locally named sizes, which are then used as parameters of other function arguments."
 
     (argext, tp2'') <-
       case pname of
@@ -1065,7 +1048,7 @@ checkOneExp e = do
       e'' <- checkExp e'
       let t = typeOf e''
       (tparams, _, _) <-
-        letGeneralise (nameFromString "<exp>") (srclocOf e) generalised [] $ toRes Nonfresh t
+        letGeneralise (nameFromString "<exp>") (srclocOf e) generalised [] $ RetType [] $ toRes Nonfresh t
       detectAmbiguousSizes
       e''' <- bindExistentialInsts =<< normTypeFully e''
       localChecks tparams e'''
@@ -1080,11 +1063,7 @@ checkSizeExp e = do
   case maybe_tysubsts of
     Left err -> throwError err
     Right (_generalised, tysubsts) -> runTermTypeM checkExp tysubsts $ do
-      e'' <- checkExp e'
-      when (hasBinding e'') $
-        typeError (srclocOf e'') mempty . withIndexLink "size-expression-bind" $
-          "Size expression with binding is forbidden."
-      normTypeFully e''
+      normTypeFully =<< checkExpForSize e'
 
 -- Verify that all sum type constructors and empty array literals have
 -- a size that is known (rigid or a type parameter).  This is to
@@ -1221,7 +1200,8 @@ causalityCheck binding_body = do
             <+> align
               ( textwrap "Bind the expression producing"
                   <+> dquotes (prettyName d)
-                  <+> "with 'let' beforehand."
+                  <+> "with 'let' beforehand,"
+                  </> "or add an explicit type ascription."
               )
 
 mustBeIrrefutable :: (MonadTypeChecker f) => Pat StructType -> f ()
@@ -1278,6 +1258,7 @@ localChecks tparams orig_body = void $ check orig_body
           </> indent 2 (align (pretty (appResType rt)))
           </> "but match-results may not be of function type."
       let ps = fmap (\(CasePat p _ _) -> p) cs
+      mapM_ checkPatLits ps
       case unmatched $ NE.toList ps of
         [] -> recurse e
         ps' ->
@@ -1389,6 +1370,18 @@ localChecks tparams orig_body = void $ check orig_body
     inBoundsF x Float16 = not $ isInfinite (realToFrac x :: Float)
     inBoundsF x Float32 = not $ isInfinite (realToFrac x :: Float)
     inBoundsF x Float64 = not $ isInfinite x
+
+    checkPatLits (PatLit (PatLitInt x) (Info (Scalar (Prim t))) loc) =
+      errorBounds (inBoundsI x t) x t loc
+    checkPatLits (PatLit (PatLitFloat x) (Info (Scalar (Prim (FloatType t)))) loc) =
+      errorBounds (inBoundsF x t) x t loc
+    checkPatLits (TuplePat ps _) = mapM_ checkPatLits ps
+    checkPatLits (RecordPat fs _) = mapM_ (checkPatLits . snd) fs
+    checkPatLits (PatParens p _) = checkPatLits p
+    checkPatLits (PatAscription p _ _) = checkPatLits p
+    checkPatLits (PatConstr _ _ ps _) = mapM_ checkPatLits ps
+    checkPatLits (PatAttr _ p _) = checkPatLits p
+    checkPatLits _ = pure ()
 
     errorBounds inBounds x ty loc =
       unless inBounds $
@@ -1544,12 +1537,21 @@ bindExistentialInsts x = do
         TermTypeM (TypeBase Size o)
       onStruct t = do
         (t', ext) <- onType t
-        -- Existential sizes at the top level of a type have nowhere to
-        -- be bound. Those that absorbed a rigid unknown size stand for
-        -- a size that is actually computed at the recorded location,
-        -- so they become rigid unknown sizes there, subjecting them to
-        -- the causality check. The rest (absorbed from declared
-        -- existentials, e.g. by a hole) are left alone.
+        -- An existential size occurring only in parameter types has nowhere to
+        -- be bound. 'checkApply' catches this unless the parameter was checked
+        -- before the size became existential (e.g. an earlier argument).
+        when (onlyInParams (S.fromList ext) t') $ do
+          let loc = maybe mempty locOf $ do
+                v <- find pending $ fvVars $ freeInType t
+                snd <$> M.lookup v constraints
+          existentialParamError loc $
+            "Existential size would appear in function parameter:"
+              </> indent 2 (pretty (toStruct t'))
+        -- Existential sizes at the top level of a type have nowhere to be
+        -- bound. Those that absorbed a rigid unknown size stand for a size that
+        -- is actually computed at the recorded location, so they become rigid
+        -- unknown sizes there, subjecting them to the causality check. The rest
+        -- only absorbed a declared existential, so they are ambiguous.
         if null ext
           then pure t'
           else do
@@ -1559,6 +1561,11 @@ bindExistentialInsts x = do
                     | Just (ExistentialSize _ mloc _) <- snd <$> M.lookup c constraints ->
                         mloc
                   _ -> Nothing
+                ambiguous v = pending v && isNothing (computedAt v)
+            forM_ (find ambiguous $ fst $ dimUses t) $ \v ->
+              typeError (maybe mempty (locOf . snd) $ M.lookup v constraints) mempty
+                . withIndexLink "ambiguous-size"
+                $ "Ambiguous size" <+> dquotes (prettyName v) <> "."
             repls <- fmap (M.fromList . catMaybes) . forM (S.toList $ fvVars $ freeInType t) $ \v ->
               case computedAt v of
                 Just dloc -> do
@@ -1679,16 +1686,18 @@ checkBinding ::
     )
 checkBinding (fname, maybe_retdecl, tparams, params, body, loc) =
   incLevel . bindingParams tparams params $ \params' -> do
-    maybe_retdecl' <- traverse checkTypeExpNonrigid maybe_retdecl
+    maybe_retdecl' <- traverse checkRetDecl maybe_retdecl
 
-    -- Bind the name in scope of its own body so it may recurse. Harmless even
-    -- when the function is not actually recursive, as name resolution has
-    -- hooked things up properly anyway. See Note [Checking recursive
-    -- functions].
+    -- Bind the function name in scope of its own body so it may recurse. See
+    -- Note [Checking recursive functions].
+    constraints <- getConstraints
+    let known v = isNothing $ isNonRigid v constraints
+        param_sizes = foldMap (fvVars . freeInType . patternStructType) params'
     self_binding <- case maybe_retdecl' of
-      Just (_, ret, ext) ->
-        BoundV tparams <$> renameTypeBinders (funType params' (RetType ext ret))
-      Nothing -> pure RecursiveV
+      Just (_, RetType _ ret, ext)
+        | all known param_sizes ->
+            BoundV tparams <$> renameTypeBinders (funType params' (RetType ext ret))
+      _ -> pure RecursiveV
     (body', body_t) <-
       localScope (\scope -> scope {scopeVtable = M.insert fname self_binding $ scopeVtable scope}) $
         checkFunBody
@@ -1699,18 +1708,23 @@ checkBinding (fname, maybe_retdecl, tparams, params, body, loc) =
 
     params'' <- mapM updateTypes params'
 
-    (maybe_retdecl'', rettype) <- case maybe_retdecl' of
-      Just (retdecl', ret, _) -> do
+    (maybe_retdecl'', RetType ext rettype) <- case maybe_retdecl' of
+      Just (retdecl', RetType ext ret, _) -> do
         ret' <- normTypeFully ret
-        pure (Just retdecl', ret')
+        pure (Just retdecl', RetType ext ret')
       Nothing ->
-        pure (Nothing, toRes Nonfresh body_t)
+        pure (Nothing, RetType [] $ toRes Nonfresh body_t)
 
     verifyFunctionParams (Just fname) params''
 
+    -- The function is not in scope in its own signature, so sizes that use its
+    -- name become existential.
+    (rettype_unscoped, self_ext) <- unscopeType loc [fname] rettype
+
     (tparams', params''', rettype') <-
       letGeneralise (baseName fname) loc tparams params''
-        =<< unscopeUnknown rettype
+        . RetType (ext <> self_ext)
+        =<< unscopeUnknown rettype_unscoped
 
     when
       ( null params
@@ -1809,19 +1823,21 @@ injectExt ext ret = RetType ext_here $ deeper ret
     deeperArg (TypeArgDim d) = TypeArgDim d
 
 -- | Find all size variables in the given type that are covered by the
--- constraints, and produce size parameters that close over them.
+-- constraints, and produce size parameters that close over them, or existential
+-- sizes in the return type.
 --
--- The passed-in list of type parameters is always prepended to the
--- produced list of type parameters.
+-- The passed-in list of type parameters is always prepended to the produced
+-- list of type parameters, and the existential sizes of the passed-in return
+-- type to the produced existential sizes.
 closeOverSizes ::
   Name ->
   SrcLoc ->
   [TypeParam] ->
   [StructType] ->
-  ResType ->
+  ResRetType ->
   Constraints ->
   TermTypeM ([TypeParam], ResRetType)
-closeOverSizes defname defloc tparams paramts ret substs = do
+closeOverSizes defname defloc tparams paramts (RetType ext ret) substs = do
   (more_tparams, retext) <-
     partitionEithers . catMaybes
       <$> mapM closeOver (M.toList $ M.map snd to_close_over)
@@ -1833,7 +1849,7 @@ closeOverSizes defname defloc tparams paramts ret substs = do
   pure
     ( tparams
         ++ more_tparams,
-      injectExt (nubOrd $ retext ++ mapMaybe mkExt (S.toList $ fvVars $ freeInType ret)) ret
+      injectExt (nubOrd $ ext ++ retext ++ mapMaybe mkExt (S.toList $ fvVars $ freeInType ret)) ret
     )
   where
     -- Diet does not matter here.
@@ -1871,9 +1887,9 @@ letGeneralise ::
   SrcLoc ->
   [TypeParam] ->
   [Pat ParamType] ->
-  ResType ->
+  ResRetType ->
   TermTypeM ([TypeParam], [Pat ParamType], ResRetType)
-letGeneralise defname defloc tparams params restype =
+letGeneralise defname defloc tparams params (RetType ext restype) =
   onFailure (CheckingLetGeneralise defname) $ do
     cur_lvl <- curLevel
     collapseInstSizes $ cur_lvl - length params
@@ -1904,7 +1920,7 @@ letGeneralise defname defloc tparams params restype =
         defloc
         tparams
         (map patternStructType params')
-        restype'
+        (RetType ext restype')
         new_substs
 
     restype''' <- updateTypes restype''
@@ -1922,6 +1938,18 @@ letGeneralise defname defloc tparams params restype =
 
     pure (tparams', params', RetType ret_dims restype''')
 
+-- | Check the return type annotation of a function. Its anonymous sizes are
+-- flexible, to be determined by the body. Its existentially quantified sizes
+-- are left unconstrained: they are only ever existential, in the type of the
+-- function. Returns the checked annotation, its elaborated type, and the names
+-- of all its sizes.
+checkRetDecl ::
+  TypeExp Exp VName ->
+  TermTypeM (TypeExp Exp VName, ResRetType, [VName])
+checkRetDecl te = do
+  (te', rettype, svars) <- checkTypeExpQuantified te
+  pure (te', rettype, svars <> retDims rettype)
+
 -- | Check the body of a function, and return it along with its type as
 -- seen from outside the function: any 'hiddenParamNames' occurring as
 -- sizes are replaced with fresh unknowns, which whoever decides the
@@ -1929,7 +1957,7 @@ letGeneralise defname defloc tparams params restype =
 checkFunBody ::
   [Pat ParamType] ->
   Exp ->
-  Maybe ResType ->
+  Maybe ResRetType ->
   SrcLoc ->
   TermTypeM (Exp, StructType)
 checkFunBody params body maybe_rettype loc = do
@@ -1939,8 +1967,8 @@ checkFunBody params body maybe_rettype loc = do
 
   -- Unify body return type with return annotation, if one exists.
   case maybe_rettype of
-    Just rettype ->
-      case find (`elem` hidden) $ fvVars $ freeInType rettype of
+    Just rettype@(RetType dims ret) ->
+      case find (`elem` hidden) $ fvVars $ freeInType ret of
         Just v ->
           typeError loc mempty $
             "The return type annotation"
@@ -1951,7 +1979,7 @@ checkFunBody params body maybe_rettype loc = do
         Nothing -> do
           let usage = mkUsage body "return type annotation"
           onFailure (CheckingReturn rettype body_t) $
-            unify usage (toStruct rettype) body_t
+            unifyRet usage (RetType dims $ toStruct ret) (RetType [] body_t)
     Nothing -> pure ()
 
   pure (body', body_t)
@@ -2150,26 +2178,43 @@ checkFunDef (fname, retdecl, tparams, params, body, loc) =
 --
 -- Which fresh sizes are absorbable is a fine line:
 --
--- - Sizes arising from instantiation - of type parameters and of size
---   parameters - are absorbable. They occur exactly once, and stand for
---   "whatever size the context provides", which may well be existential.
+-- - Sizes arising from instantiation of type parameters are absorbable. They
+--   occur exactly once, and stand for "whatever size the context provides",
+--   which may well be existential.
+--
+-- - Sizes arising from instantiation of size parameters are absorbable only if
+--   the size parameter is used constructively in the parameter types, such
+--   that its value is determined by the arguments (as in tests/issue1168.fut).
+--   Otherwise its value must be known at the instantiation site, and cannot be
+--   an existential size computed by it. For example:
+--
+--    def f [m] (g: i64 -> [m]i32) (x: i64) : [m]i32 = g x
+--
+--   We must not allow @f@ to be applied to a function that returns an array of
+--   the size of its argument. If the size parameter is also used
+--   constructively, as in
+--
+--    def f [m] (g: i64 -> [m]i32) (xs: [m]i32) : [m]i32 = map2 (+) (g 3) xs
+--
+--   then absorbing makes it an existential size in the type of a later
+--   parameter, which is rejected as for any other function.
 --
 -- - The sizes of a hole ('replaceTyVarsAbsorbable') are absorbable, as a hole
 --   adopts whatever type the context provides. This includes adopting declared
 --   existentials: a flexible existential that unification resolves to an
---   absorbable size is absorbed by it (see the end of the arrow case of
+--   absorbable size is absorbed by it (see the end of 'subunifyRet' in
 --   'unifyWith').
 --
--- - The sizes of the inferred return type of a lambda and of a constructor
---   expression are likewise absorbable: a lambda returns whatever type the
---   context requires (in particular a lambda body ending in "#None" may well
---   have an existential option type), and the payload sizes of a constructor
---   application that are not determined by its arguments - notably those of
---   the *other* constructors - are adopted from the context. Relatedly, the
---   inferred return type of a lambda only hides (existentially binds) sizes
---   that are rigid; a still-flexible size has not been determined yet, and
---   hiding it would sever its connection to whatever the enclosing context
---   determines it to be (see 'inferReturnSizes').
+-- - The sizes of a constructor expression are likewise absorbable: the payload
+--   sizes of a constructor application that are not determined by its
+--   arguments - notably those of the *other* constructors - are adopted from
+--   the context. The return type of a lambda without an annotation is just the
+--   type of its body, so a lambda body ending in "#None" may in this way have
+--   an existential option type. Relatedly, the inferred return type of a
+--   lambda only hides (existentially binds) sizes that are rigid; a
+--   still-flexible size has not been determined yet, and hiding it would
+--   sever its connection to whatever the enclosing context determines it to
+--   be (see 'inferReturnSizes').
 --
 -- - Sizes in the types of lambda parameters and patterns ('replaceTyVars') are
 --   not absorbable (they are constrained 'InstSize' 'Unlifted', which can link
@@ -2207,8 +2252,8 @@ checkFunDef (fname, retdecl, tparams, params, body, loc) =
 -- 'bindExistentialInsts' turns it into a rigid unknown size at the recorded
 -- location. The causality check then rejects expressions that need it (a sum
 -- constructor, say) before it is computed, with no knowledge of this
--- machinery. Two subtleties: the ext variables temporarily introduced in the
--- arrow case of 'unifyWith' shadow the registered constraints of the binders,
+-- machinery. Two subtleties: the ext variables temporarily introduced by
+-- 'subunifyRet' in 'unifyWith' shadow the registered constraints of the binders,
 -- so the rigidity of a binder is determined from the constraints as they were
 -- before ('rigidPre'); and a pending size that checkApply has already bound in
 -- a remaining parameter type (of a partially applied function) is registered
@@ -2217,40 +2262,22 @@ checkFunDef (fname, retdecl, tparams, params, body, loc) =
 
 -- Note [Checking recursive functions]
 --
--- A function may refer to itself in its own body. The difficulty is that the
--- function's type is not fully known until we have checked that body, so we
--- cannot simply look the name up like any other. We follow the textbook
--- Hindley-Milner treatment on monomoprhic recursion, where all occurrences of
--- the function within its own body share a single type. However, we add the
--- twist that *size parameters* are allowed to differ.
---
--- The handling is spread across name resolution and the two type-checking
--- passes:
+-- A top level function may refer to itself in its own body. The difficulty is
+-- that the function's type is in general not fully known until we have checked
+-- that body. For types, we follow the textbook Hindley-Milner treatment of
+-- monomorphic recursion, where all occurrences of the function within its own
+-- body share a single type. For sizes, we instead require the type to be
+-- written, which lets sizes differ between occurrences.
 --
 -- 1. Name resolution brings the function name into scope of its own body, but
 --    only for *syntactic* functions (those with parameters).
 --
--- 2. The unsized pass binds the name to a fresh monomorphic type variable while
---    checking the body, then emits a single constraint equating that variable
---    with the actual function type. This is standard monomorphic recursion.
+-- 2. The unsized pass binds the function name to a fresh monomorphic type
+--    variable while checking the body, then equates that variable with the
+--    actual function type.
 --
--- 3. The sized pass considers two cases, distinguished by whether the function
---    has a declared return type:
---
---    * With a declared return type, the function's size-precise type is known
---      before we check the body, so we bind the name to that type scheme
---      ('BoundV'). Recursive occurrences are then instantiated like calls to
---      any other function: sizes are refreshed per occurrence, but the size
---      *relationships* of the signature are kept - e.g. that '[n]i32 -> [n]i32'
---      returns an array the size of its argument. This permits size-polymorphic
---      recursion.
---
---    * Without a declared return type, we cannot know the return type in
---      advance, so we bind the name to 'RecursiveV' . 'lookupVar' then resolves
---      each occurrence with 'replaceTyVars' on the type the unsized pass
---      recorded, which creates *fresh, unrelated* sizes for every dimension,
---      which is OK whenever no size relationship in the return type matters.
---      This means we cannot *infer* size constraints for recursive functions.
---
--- Only top-level self-recursion is handled. Mutual recursion and local
--- (let-bound) recursion are not.
+-- 3. The sized pass binds the function name to the type scheme of the function
+--    ('BoundV'), so recursive occurrences are checked like calls to any other
+--    function. This requires the return type to be declared and every size in
+--    the parameter types to be written; otherwise the name is bound to
+--    'RecursiveV', and any occurrence is an error.

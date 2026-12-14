@@ -226,6 +226,8 @@ struct subtask {
 
   /* Shared variables across subtasks */
   volatile int *counter; // Counter for ongoing subtasks
+  volatile int *error;
+
   // Shared task timers and iterators
   int64_t *task_time;
   int64_t *task_iter;
@@ -514,11 +516,6 @@ struct scheduler {
   // If there is work to steal => active_work > 0
   volatile int active_work;
 
-  // Only one error can be returned at the time now.  Maybe we can
-  // provide a stack like structure for pushing errors onto if we wish
-  // to backpropagte multiple errors
-  volatile int error;
-
   // kappa time unit in nanoseconds
   double kappa;
 };
@@ -551,7 +548,8 @@ static int random_other_worker(struct scheduler *scheduler, int my_id) {
 
 static inline int64_t compute_chunk_size(int64_t minimum_chunk_size, double kappa, struct subtask* subtask)
 {
-  double C = (double)*subtask->task_time / (double)*subtask->task_iter;
+  double C = (double)__atomic_load_n(subtask->task_time, __ATOMIC_RELAXED)
+    / (double)__atomic_load_n(subtask->task_iter, __ATOMIC_RELAXED);
   if (C == 0.0F) C += DBL_EPSILON;
   return smax64((int64_t)(kappa / C), minimum_chunk_size);
 }
@@ -562,7 +560,7 @@ static inline struct subtask* chunk_subtask(struct worker* worker, struct subtas
 {
   if (subtask->chunkable) {
     // Do we have information from previous runs avaliable
-    if (*subtask->task_iter > 0) {
+    if (__atomic_load_n(subtask->task_iter, __ATOMIC_RELAXED) > 0) {
       subtask->chunk_size = compute_chunk_size(worker->scheduler->minimum_chunk_size,
                                                worker->scheduler->kappa,
                                                subtask);
@@ -600,17 +598,11 @@ static inline int run_subtask(struct worker* worker, struct subtask* subtask)
                         subtask->id,
                         worker->tid);
   worker->nested--;
-  // Some error occured during some other subtask
-  // so we just clean-up and return
-  if (worker->scheduler->error != 0) {
-    // Even a failed task counts as finished.
-    __atomic_fetch_sub(subtask->counter, 1, __ATOMIC_RELAXED);
-    free(subtask);
-    return 0;
-  }
+
   if (err != 0) {
-    __atomic_store_n(&worker->scheduler->error, err, __ATOMIC_RELAXED);
+    __atomic_store_n(subtask->error, err, __ATOMIC_RELAXED);
   }
+
   // Total sequential time spent
   int64_t time_elapsed = total_now(worker->total, worker->timer);
 #if defined(MCPROFILE)
@@ -621,10 +613,10 @@ static inline int run_subtask(struct worker* worker, struct subtask* subtask)
   // These updates should really be done using a single atomic CAS operation
   __atomic_fetch_add(subtask->task_time, time_elapsed, __ATOMIC_RELAXED);
   __atomic_fetch_add(subtask->task_iter, iter, __ATOMIC_RELAXED);
-  // We need a fence here, since if the counter is decremented before either
-  // of the two above are updated bad things can happen, e.g. if they are stack-allocated
-  __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  __atomic_fetch_sub(subtask->counter, 1, __ATOMIC_RELAXED);
+  // The decrement releases everything this subtask has written (results,
+  // the error, and the timers above, which may be stack-allocated) to the
+  // thread waiting for the counter to reach zero.
+  __atomic_fetch_sub(subtask->counter, 1, __ATOMIC_RELEASE);
   free(subtask);
   return 0;
 }
@@ -632,8 +624,8 @@ static inline int run_subtask(struct worker* worker, struct subtask* subtask)
 
 static inline int is_small(struct scheduler_segop *task, struct scheduler *scheduler, int *nsubtasks)
 {
-  int64_t time = *task->task_time;
-  int64_t iter = *task->task_iter;
+  int64_t time = __atomic_load_n(task->task_time, __ATOMIC_RELAXED);
+  int64_t iter = __atomic_load_n(task->task_iter, __ATOMIC_RELAXED);
 
   if (task->sched == DYNAMIC || iter == 0) {
     *nsubtasks = scheduler->num_threads;
@@ -664,6 +656,7 @@ static inline struct subtask* create_subtask(parloop_fn fn,
                                              void* args,
                                              const char* name,
                                              volatile int* counter,
+                                             volatile int* error,
                                              int64_t *timer,
                                              int64_t *iter,
                                              int64_t start, int64_t end,
@@ -680,6 +673,7 @@ static inline struct subtask* create_subtask(parloop_fn fn,
   subtask->args       = args;
 
   subtask->counter    = counter;
+  subtask->error      = error;
   subtask->task_time  = timer;
   subtask->task_iter  = iter;
 
@@ -694,6 +688,7 @@ static inline struct subtask* create_subtask(parloop_fn fn,
 }
 
 static int dummy_counter = 0;
+static int dummy_error = 0;
 static int64_t dummy_timer = 0;
 static int64_t dummy_iter = 0;
 
@@ -716,17 +711,18 @@ static inline void wake_up_threads(struct scheduler *scheduler, int start_tid, i
 #endif
   for (int i = start_tid; i < end_tid; i++) {
     struct subtask *subtask = create_subtask(dummy_fn, NULL, "dummy_fn",
-                                            &dummy_counter,
-                                            &dummy_timer, &dummy_iter,
-                                            0, 0,
-                                            0, 0,
-                                            0);
+                                             &dummy_counter,
+                                             &dummy_error,
+                                             &dummy_timer, &dummy_iter,
+                                             0, 0,
+                                             0, 0,
+                                             0);
     CHECK_ERR(subtask_queue_enqueue(&scheduler->workers[i], subtask), "subtask_queue_enqueue");
   }
 }
 
 static inline int is_finished(struct worker *worker) {
-  return worker->dead && subtask_queue_is_empty(&worker->q);
+  return __atomic_load_n(&worker->dead, __ATOMIC_RELAXED) && subtask_queue_is_empty(&worker->q);
 }
 
 // Try to steal from a random queue
@@ -797,6 +793,7 @@ static inline int scheduler_execute_parloop(struct scheduler *scheduler,
   int64_t remainder = info.remainder;
   int nsubtasks = info.nsubtasks;
   volatile int join_counter = nsubtasks;
+  volatile int error = 0;
 
   // Shared timer used to sum up all
   // sequential work from each subtask
@@ -816,11 +813,11 @@ static inline int scheduler_execute_parloop(struct scheduler *scheduler,
   int64_t end = iter_pr_subtask + (int64_t)(remainder != 0);
   for (int subtask_id = 0; subtask_id < nsubtasks; subtask_id++) {
     struct subtask *subtask = create_subtask(task->fn, task->args, task->name,
-                                              &join_counter,
-                                              &task_timer, &task_iter,
-                                              start, end,
-                                              chunkable, chunk_size,
-                                              subtask_id);
+                                             &join_counter, &error,
+                                             &task_timer, &task_iter,
+                                             start, end,
+                                             chunkable, chunk_size,
+                                             subtask_id);
     assert(subtask != NULL);
     // In most cases we will never have more subtasks than workers,
     // but there can be exceptions (e.g. the kappa tuning function).
@@ -840,7 +837,7 @@ static inline int scheduler_execute_parloop(struct scheduler *scheduler,
   }
 
   // Join (wait for subtasks to finish)
-  while(join_counter != 0) {
+  while (__atomic_load_n(&join_counter, __ATOMIC_ACQUIRE) != 0) {
     if (!subtask_queue_is_empty(&worker->q)) {
       struct subtask *subtask = NULL;
       int err = subtask_queue_dequeue(worker, &subtask, 0);
@@ -865,9 +862,8 @@ static inline int scheduler_execute_parloop(struct scheduler *scheduler,
 
   // Write back timing results of all sequential work
   (*timer) += task_timer;
-  return scheduler->error;
+  return error;
 }
-
 
 static inline int scheduler_execute_task(struct scheduler *scheduler,
                                          struct scheduler_parloop *task)
@@ -952,9 +948,12 @@ static inline int scheduler_prepare_task(struct scheduler* scheduler,
   }
 
   info.wake_up_threads = 0;
-  // We only use the nested parallel segop function if we can't exchaust all cores
-  // using the outer most level
-  if (task->nested_fn != NULL && info.nsubtasks < scheduler->num_threads && info.nsubtasks == task->iterations) {
+  // We only use the nested parallel segop function if we can't exhaust all
+  // cores using the outermost level, and the task is not empty.
+  if (task->nested_fn != NULL &&
+      task->iterations > 0 &&
+      info.nsubtasks < scheduler->num_threads &&
+      info.nsubtasks == task->iterations) {
     if (worker->nested == 0)
       info.wake_up_threads = 1;
     return task->nested_fn(task->args, task->iterations, worker->tid, info);
@@ -1104,7 +1103,6 @@ static int scheduler_init(struct scheduler *scheduler,
   scheduler->kappa = kappa;
   scheduler->num_threads = num_workers;
   scheduler->active_work = 0;
-  scheduler->error = 0;
 
   scheduler->workers = calloc(num_workers, sizeof(struct worker));
 
@@ -1143,7 +1141,7 @@ static int scheduler_destroy(struct scheduler *scheduler) {
   // First mark them all as dead.
   for (int i = 1; i < scheduler->num_threads; i++) {
     struct worker *cur_worker = &scheduler->workers[i];
-    cur_worker->dead = 1;
+    __atomic_store_n(&cur_worker->dead, 1, __ATOMIC_RELAXED);
   }
 
   // Then destroy their task queues (this will wake up the threads and

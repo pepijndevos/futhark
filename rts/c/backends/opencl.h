@@ -434,6 +434,8 @@ struct futhark_context {
   lock_t lock;
   char *error;
   lock_t error_lock;
+  lock_t mem_lock; // Protects the memory usage statistics.
+  lock_t log_lock; // Protect logging stream.
   FILE *log;
   struct constants *constants;
   struct free_list free_list;
@@ -448,6 +450,8 @@ struct futhark_context {
   cl_mem global_failure_args;
   // True if a potentially failing kernel has been enqueued.
   cl_int failure_is_an_option;
+  cl_mem bookkeeping_counters;
+  cl_mem bookkeeping_locks;
   int total_runs;
   long int total_runtime;
   int64_t peak_mem_usage_device;
@@ -634,7 +638,8 @@ static cl_event* opencl_event_new(struct futhark_context* ctx) {
   }
 }
 
-static int opencl_event_report(struct str_builder* sb, cl_event* e) {
+static int opencl_event_report(struct str_builder* sb, void* p) {
+  cl_event* e = (cl_event*)p;
   cl_int err;
   cl_ulong start_t, end_t;
 
@@ -670,6 +675,19 @@ static int opencl_event_report(struct str_builder* sb, cl_event* e) {
   return 0;
 }
 
+static int zero_bookkeeping(struct futhark_context* ctx) {
+  cl_int zero = 0;
+  OPENCL_SUCCEED_OR_RETURN(clEnqueueFillBuffer(ctx->queue, ctx->bookkeeping_counters,
+                                               &zero, sizeof(zero),
+                                               0, sizeof(int32_t)*bookkeeping_counters_size,
+                                               0, NULL, NULL));
+  OPENCL_SUCCEED_OR_RETURN(clEnqueueFillBuffer(ctx->queue, ctx->bookkeeping_locks,
+                                               &zero, sizeof(zero),
+                                               0, sizeof(int32_t)*bookkeeping_locks_size,
+                                               0, NULL, NULL));
+  return 0;
+}
+
 int futhark_context_sync(struct futhark_context* ctx) {
   // Check for any delayed error.
   cl_int failure_idx = -1;
@@ -693,6 +711,11 @@ int futhark_context_sync(struct futhark_context* ctx) {
                              clEnqueueWriteBuffer(ctx->queue, ctx->global_failure, CL_TRUE,
                                                   0, sizeof(cl_int), &no_failure,
                                                   0, NULL, NULL));
+
+    // The failing kernel may have left the bookkeeping buffers nonzero.
+    if (zero_bookkeeping(ctx) != 0) {
+      return 1;
+    }
 
     int64_t args[max_failure_args+1];
     OPENCL_SUCCEED_OR_RETURN(
@@ -1152,6 +1175,18 @@ int backend_context_setup(struct futhark_context* ctx) {
                    sizeof(int64_t)*(max_failure_args+1), NULL, &error);
   OPENCL_SUCCEED_OR_RETURN(error);
 
+  ctx->bookkeeping_counters =
+    clCreateBuffer(ctx->ctx, CL_MEM_READ_WRITE,
+                   sizeof(int32_t)*bookkeeping_counters_size, NULL, &error);
+  OPENCL_SUCCEED_OR_RETURN(error);
+  ctx->bookkeeping_locks =
+    clCreateBuffer(ctx->ctx, CL_MEM_READ_WRITE,
+                   sizeof(int32_t)*bookkeeping_locks_size, NULL, &error);
+  OPENCL_SUCCEED_OR_RETURN(error);
+  if (zero_bookkeeping(ctx) != 0) {
+    return 1;
+  }
+
   if ((ctx->kernels = init_builtin_kernels(ctx)) == NULL) {
     return 1;
   }
@@ -1166,6 +1201,8 @@ void backend_context_teardown(struct futhark_context* ctx) {
     free_builtin_kernels(ctx, ctx->kernels);
     OPENCL_SUCCEED_FATAL(clReleaseMemObject(ctx->global_failure));
     OPENCL_SUCCEED_FATAL(clReleaseMemObject(ctx->global_failure_args));
+    OPENCL_SUCCEED_FATAL(clReleaseMemObject(ctx->bookkeeping_counters));
+    OPENCL_SUCCEED_FATAL(clReleaseMemObject(ctx->bookkeeping_locks));
     (void)gpu_free_all(ctx);
     (void)clReleaseProgram(ctx->clprogram);
     (void)clReleaseCommandQueue(ctx->queue);
@@ -1213,7 +1250,7 @@ static int gpu_scalar_to_device(struct futhark_context* ctx,
               provenance,
               NULL,
               event,
-              (event_report_fn)opencl_event_report);
+              opencl_event_report);
   }
   OPENCL_SUCCEED_OR_RETURN
     (clEnqueueWriteBuffer
@@ -1233,7 +1270,7 @@ static int gpu_scalar_from_device(struct futhark_context* ctx,
               provenance,
               NULL,
               event,
-              (event_report_fn)opencl_event_report);
+              opencl_event_report);
   }
   OPENCL_SUCCEED_OR_RETURN
     (clEnqueueReadBuffer
@@ -1254,7 +1291,7 @@ static int gpu_memcpy(struct futhark_context* ctx, const char *provenance,
                 provenance,
                 NULL,
                 event,
-                (event_report_fn)opencl_event_report);
+                opencl_event_report);
     }
     // OpenCL swaps the usual order of operands for memcpy()-like
     // functions.  The order below is not a typo.
@@ -1282,7 +1319,7 @@ static int memcpy_host2gpu(struct futhark_context* ctx, const char *provenance,
                 provenance,
                 NULL,
                 event,
-                (event_report_fn)opencl_event_report);
+                opencl_event_report);
     }
     OPENCL_SUCCEED_OR_RETURN
       (clEnqueueWriteBuffer(ctx->queue,
@@ -1311,7 +1348,7 @@ static int memcpy_gpu2host(struct futhark_context* ctx, const char *provenance,
                 provenance,
                 NULL,
                 event,
-                (event_report_fn)opencl_event_report);
+                opencl_event_report);
     }
     OPENCL_SUCCEED_OR_RETURN
       (clEnqueueReadBuffer(ctx->queue, src,
@@ -1361,7 +1398,7 @@ static int gpu_launch_kernel(struct futhark_context* ctx,
               provenance,
               kvs,
               event,
-              (event_report_fn)opencl_event_report);
+              opencl_event_report);
   }
 
   if (ctx->debugging) {

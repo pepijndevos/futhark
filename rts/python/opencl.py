@@ -183,6 +183,14 @@ def initialise_opencl_object(
     )
     self.failure_is_an_option = np.int32(0)
 
+    self.bookkeeping_counters = self.pool.allocate(
+        np.int32().itemsize * self.bookkeeping_counters_size
+    )
+    self.bookkeeping_locks = self.pool.allocate(
+        np.int32().itemsize * self.bookkeeping_locks_size
+    )
+    zero_bookkeeping(self)
+
     if "default_group_size" in user_sizes:
         default_group_size = user_sizes["default_group_size"]
         del user_sizes["default_group_size"]
@@ -389,6 +397,23 @@ def opencl_free_all(self):
     self.pool.free_held()
 
 
+def zero_bookkeeping(self):
+    cl.enqueue_fill_buffer(
+        self.queue,
+        self.bookkeeping_counters,
+        np.int32(0),
+        0,
+        np.int32().itemsize * self.bookkeeping_counters_size,
+    )
+    cl.enqueue_fill_buffer(
+        self.queue,
+        self.bookkeeping_locks,
+        np.int32(0),
+        0,
+        np.int32().itemsize * self.bookkeeping_locks_size,
+    )
+
+
 def sync(self):
     failure = np.empty(1, dtype=np.int32)
     cl.enqueue_copy(self.queue, failure, self.global_failure, is_blocking=True)
@@ -402,6 +427,9 @@ def sync(self):
             0,
             np.int32().itemsize,
         )
+
+        # The failing kernel may have left the bookkeeping buffers nonzero.
+        zero_bookkeeping(self)
 
         # Read failure args.
         failure_args = np.empty(
@@ -418,8 +446,9 @@ def sync(self):
 
 
 def map_transpose_gpu2gpu(
-    self, elem_size, dst, dst_offset, src, src_offset, k, n, m
+    self, elem_size, dst, dst_offset, src, src_offset, tr
 ):
+    k, n, m = tr[0:3]
     kernels = self.transpose_kernels[elem_size]
     kernel = kernels["default"]
     mulx = TR_BLOCK_DIM / n
@@ -440,17 +469,18 @@ def map_transpose_gpu2gpu(
 
     kernel.set_args(
         cl.LocalMemory(TR_TILE_DIM * (TR_TILE_DIM + 1) * elem_size),
-        dst,
         dst_offset,
-        src,
         src_offset,
         k32,
         m32,
         n32,
+        *[np.int32(x) for x in tr[3:]],
         mulx32,
         muly32,
         np.int32(0),
         np.int32(0),
+        dst,
+        src,
     )
     cl.enqueue_nd_range_kernel(self.queue, kernel, dims, group_dims)
 
@@ -488,13 +518,13 @@ def copy_elements_gpu2gpu(
     kernel = self.copy_kernels[elem_size]
     kernel.set_args(
         cl.LocalMemory(1),
-        dst,
         dst_offset,
-        src,
         src_offset,
         n,
         np.int32(r),
         *layout_args,
+        dst,
+        src,
     )
     w = 256
     dims = ((n + w - 1) // w * w,)
@@ -521,9 +551,8 @@ def lmad_copy_gpu2gpu(
     else:
         tr = lmad_map_tr(dst_strides, src_strides, shape)
         if tr is not None:
-            k, n, m = tr
             map_transpose_gpu2gpu(
-                self, elem_size, dst, dst_offset, src, src_offset, k, m, n
+                self, elem_size, dst, dst_offset, src, src_offset, tr
             )
         else:
             copy_elements_gpu2gpu(

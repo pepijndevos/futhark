@@ -11,14 +11,12 @@ module Futhark.CodeGen.Backends.MulticoreC
     operations,
     cliOptions,
     compileOp,
+    compileSegOp,
     ValueType (..),
     paramToCType,
     prepareTaskStruct,
     closureFreeStructField,
     generateParLoopFn,
-    addTimingFields,
-    functionTiming,
-    functionIterations,
     multicoreDef,
     multicoreName,
     DefSpecifier,
@@ -33,7 +31,12 @@ import Data.Maybe
 import Data.Text qualified as T
 import Futhark.CodeGen.Backends.GenericC qualified as GC
 import Futhark.CodeGen.Backends.GenericC.Options
-import Futhark.CodeGen.Backends.MulticoreC.Boilerplate (generateBoilerplate)
+import Futhark.CodeGen.Backends.MulticoreC.Boilerplate
+  ( addTimingFields,
+    functionIterations,
+    functionTiming,
+    generateBoilerplate,
+  )
 import Futhark.CodeGen.Backends.SimpleRep
 import Futhark.CodeGen.ImpCode.Multicore hiding (ValueType)
 import Futhark.CodeGen.ImpGen.Multicore qualified as ImpGen
@@ -70,6 +73,32 @@ cliOptions =
       }
   ]
 
+parallelLmadcopyCPU :: GC.DoCopy op s
+parallelLmadcopyCPU _ t shape dst (dstoffset, dststride) src (srcoffset, srcstride) = do
+  let fname :: String
+      (fname, ty) =
+        case primByteSize t :: Int of
+          1 -> ("par_lmad_copy_1b", [C.cty|typename uint8_t|])
+          2 -> ("par_lmad_copy_2b", [C.cty|typename uint16_t|])
+          4 -> ("par_lmad_copy_4b", [C.cty|typename uint32_t|])
+          8 -> ("par_lmad_copy_8b", [C.cty|typename uint64_t|])
+          k -> error $ "parallelLmadcopyCPU: " <> show k
+      r = length shape
+      dststride_inits = [[C.cinit|$exp:e|] | Count e <- dststride]
+      srcstride_inits = [[C.cinit|$exp:e|] | Count e <- srcstride]
+      shape_inits = [[C.cinit|$exp:e|] | Count e <- shape]
+  GC.stm
+    [C.cstm|
+         $id:fname(ctx,
+                   &ctx->program->futhark_mc_copy_total_time,
+                   &ctx->program->futhark_mc_copy_total_iter,
+                   $int:r,
+                   ($ty:ty*) $exp:dst, $exp:(unCount dstoffset),
+                   (typename int64_t[]){ $inits:dststride_inits },
+                   ($ty:ty*) $exp:src, $exp:(unCount srcoffset),
+                   (typename int64_t[]){ $inits:srcstride_inits },
+                   (typename int64_t[]){ $inits:shape_inits });|]
+
 -- | Operations for generating multicore code.
 operations :: GC.Operations Multicore s
 operations =
@@ -83,7 +112,8 @@ operations =
         -- that contain parallel operations.
         ( [C.citems|worker_local = &ctx->scheduler.workers[0];|],
           []
-        )
+        ),
+      GC.opsCopies = M.singleton (DefaultSpace, DefaultSpace) parallelLmadcopyCPU
     }
 
 closureFreeStructField :: VName -> Name
@@ -110,8 +140,8 @@ compileFreeStructFields = zipWith field
 compileRetvalStructFields :: [VName] -> [(C.Type, C.Type, ValueType)] -> [C.FieldGroup]
 compileRetvalStructFields = zipWith field
   where
-    field name (ty, _, Prim _) =
-      [C.csdecl|$ty:ty *$id:(closureRetvalStructField name);|]
+    field name (_, storage_ty, Prim _) =
+      [C.csdecl|$ty:storage_ty *$id:(closureRetvalStructField name);|]
     field name (ty, _, ScalarMem) =
       [C.csdecl|$ty:ty $id:(closureRetvalStructField name);|]
     field name (_, _, _) =
@@ -134,32 +164,49 @@ compileSetStructValues struct = zipWith field
     field name (_, _, ScalarMem) =
       [C.cstm|$id:struct.$id:(closureFreeStructField name)=$id:name;|]
 
+-- | Point the retval fields of a task struct at the variables that will receive
+-- the results, and return the statements that must be executed after the task
+-- has run. A scalar retval field points to the storage representation of its
+-- type (see 'compileRetvalStructFields'). When that differs from the
+-- representation of the variable itself, the field instead points to a
+-- temporary in storage representation, which is converted back after the task
+-- has run. This happens for 'Float16' when it is emulated with 'float'.
 compileSetRetvalStructValues ::
   (C.ToIdent a) =>
   a ->
   [VName] ->
   [(C.Type, C.Type, ValueType)] ->
-  [C.Stm]
-compileSetRetvalStructValues struct vnames we = concat $ zipWith field vnames we
+  GC.CompilerM op s [C.Stm]
+compileSetRetvalStructValues struct vnames we = concat <$> zipWithM field vnames we
   where
-    field name (ct, _, Prim _) =
-      [C.cstms|$id:struct.$id:(closureRetvalStructField name)=(($ty:ct*)&$id:name);
-               $escstm:("#if defined(ISPC)")
-               $id:struct.$id:(closureRetvalStructField name)+= programIndex;
-               $escstm:("#endif")|]
-    field name (_, _, MemBlock) =
-      [C.cstms|$id:struct.$id:(closureRetvalStructField name)=$id:name.mem;|]
-    field name (_, _, RawMem) =
-      [C.cstms|$id:struct.$id:(closureRetvalStructField name)=$id:name;|]
-    field name (_, _, ScalarMem) =
-      [C.cstms|$id:struct.$id:(closureRetvalStructField name)=$id:name;|]
+    field name (ct, storage_ty, Prim pt)
+      | ct == storage_ty = do
+          point name storage_ty
+          pure []
+      | otherwise = do
+          tmp <- newVName $ baseName name <> "_storage"
+          GC.decl [C.cdecl|$ty:storage_ty $id:tmp = $exp:(toStorage pt (C.toExp name noLoc));|]
+          point tmp storage_ty
+          pure [[C.cstm|$id:name = $exp:(fromStorage pt (C.toExp tmp noLoc));|]]
+      where
+        point v ty =
+          GC.stm [C.cstm|$id:struct.$id:(closureRetvalStructField name)=(($ty:ty*)&$id:v);|]
+    field name (_, _, MemBlock) = do
+      GC.stm [C.cstm|$id:struct.$id:(closureRetvalStructField name)=$id:name.mem;|]
+      pure []
+    field name (_, _, RawMem) = do
+      GC.stm [C.cstm|$id:struct.$id:(closureRetvalStructField name)=$id:name;|]
+      pure []
+    field name (_, _, ScalarMem) = do
+      GC.stm [C.cstm|$id:struct.$id:(closureRetvalStructField name)=$id:name;|]
+      pure []
 
 compileGetRetvalStructVals :: (C.ToIdent a) => a -> [VName] -> [(C.Type, C.Type, ValueType)] -> [C.InitGroup]
 compileGetRetvalStructVals struct = zipWith field
   where
-    field name (ty, _storage_ty, Prim _) =
+    field name (ty, _storage_ty, Prim pt) =
       let inner = [C.cexp|*$id:struct->$id:(closureRetvalStructField name)|]
-       in [C.cdecl|$ty:ty $id:name = $exp:inner;|]
+       in [C.cdecl|$ty:ty $id:name = $exp:(fromStorage pt inner);|]
     field name (ty, _, ScalarMem) =
       [C.cdecl|$ty:ty $id:name = $id:struct->$id:(closureRetvalStructField name);|]
     field name (ty, _, _) =
@@ -190,8 +237,8 @@ compileGetStructVals struct = zipWith field
 compileWriteBackResVals :: (C.ToIdent a) => a -> [VName] -> [(C.Type, C.Type, ValueType)] -> [C.Stm]
 compileWriteBackResVals struct = zipWith field
   where
-    field name (_, _, Prim _) =
-      [C.cstm|*$id:struct->$id:(closureRetvalStructField name) = $exp:(C.toExp name noLoc);|]
+    field name (_, _, Prim pt) =
+      [C.cstm|*$id:struct->$id:(closureRetvalStructField name) = $exp:(toStorage pt (C.toExp name noLoc));|]
     field name (_, _, ScalarMem) =
       [C.cstm|$id:struct->$id:(closureRetvalStructField name) = $id:name;|]
     field name (_, _, _) =
@@ -236,20 +283,9 @@ benchmarkCode name code = do
                  $exp:provenance,
                  NULL,
                  $id:event,
-                 (typename event_report_fn)mc_event_report);
+                 mc_event_report);
        lock_unlock(&ctx->event_list_lock);
      }|]
-
-functionTiming :: Name -> C.Id
-functionTiming = (`C.toIdent` mempty) . (<> "_total_time")
-
-functionIterations :: Name -> C.Id
-functionIterations = (`C.toIdent` mempty) . (<> "_total_iter")
-
-addTimingFields :: Name -> GC.CompilerM op s ()
-addTimingFields name = do
-  GC.contextField (functionTiming name) [C.cty|typename int64_t|] $ Just [C.cexp|0|]
-  GC.contextField (functionIterations name) [C.cty|typename int64_t|] $ Just [C.cexp|0|]
 
 multicoreName :: Name -> GC.CompilerM op s Name
 multicoreName s = do
@@ -286,6 +322,7 @@ generateParLoopFn lexical basename code fstruct free retval = do
         mapM_ GC.item =<< GC.declAllocatedMem
         mapM_ GC.item code'
         free_mem <- GC.freeAllocatedMem
+        mapM_ GC.item =<< GC.errorLabel
         GC.stm [C.cstm|cleanup: {$stms:free_cached $items:free_mem}|]
     pure
       [C.cedecl|int $id:s(void *args, typename int64_t iterations, int tid, struct scheduler_info info) {
@@ -307,7 +344,7 @@ prepareTaskStruct ::
   [(C.Type, C.Type, ValueType)] ->
   [VName] ->
   [(C.Type, C.Type, ValueType)] ->
-  GC.CompilerM Multicore s Name
+  GC.CompilerM Multicore s (Name, [C.Stm])
 prepareTaskStruct def name free_args free_ctypes retval_args retval_ctypes = do
   let makeStruct s =
         pure
@@ -321,19 +358,22 @@ prepareTaskStruct def name free_args free_ctypes retval_args retval_ctypes = do
   GC.decl [C.cdecl|struct $id:fstruct $id:fstruct';|]
   GC.stm [C.cstm|$id:fstruct'.ctx = ctx;|]
   GC.stms [C.cstms|$stms:(compileSetStructValues fstruct' free_args free_ctypes)|]
-  GC.stms [C.cstms|$stms:(compileSetRetvalStructValues fstruct' retval_args retval_ctypes)|]
-  pure fstruct
+  after <- compileSetRetvalStructValues fstruct' retval_args retval_ctypes
+  pure (fstruct, after)
 
--- Generate a segop function for top_level and potentially nested SegOp code
-compileOp :: GC.OpCompiler Multicore s
-compileOp (GetLoopBounds start end) = do
-  GC.stm [C.cstm|$id:start = start;|]
-  GC.stm [C.cstm|$id:end = end;|]
-compileOp (GetTaskId v) =
-  GC.stm [C.cstm|$id:v = subtask_id;|]
-compileOp (GetNumTasks v) =
-  GC.stm [C.cstm|$id:v = info.nsubtasks;|]
-compileOp (SegOp name params seq_task par_task retvals (SchedulerInfo e sched)) = do
+-- | Compile a v'SegOp'. The 'KernelHandling' says whether the nested
+-- 'ISPCKernel's of its tasks are compiled into the task functions, or into
+-- functions of their own.
+compileSegOp ::
+  KernelHandling ->
+  Name ->
+  [Param] ->
+  ParallelTask ->
+  Maybe ParallelTask ->
+  [Param] ->
+  SchedulerInfo ->
+  GC.CompilerM Multicore s ()
+compileSegOp kernels name params seq_task par_task retvals (SchedulerInfo e sched) = do
   let (ParallelTask seq_code) = seq_task
   free_ctypes <- mapM paramToCType params
   retval_ctypes <- mapM paramToCType retvals
@@ -344,9 +384,9 @@ compileOp (SegOp name params seq_task par_task retvals (SchedulerInfo e sched)) 
 
   e' <- GC.compileExp e
 
-  let lexical = lexicalMemoryUsageMC TraverseKernels $ Function Nothing [] params mempty seq_code
+  let lexical = lexicalMemoryUsageMC kernels $ Function Nothing [] params mempty seq_code
 
-  fstruct <-
+  (fstruct, read_retvals) <-
     prepareTaskStruct multicoreDef "task" free_args free_ctypes retval_args retval_ctypes
 
   fpar_task <- generateParLoopFn lexical (name <> "_task") seq_code fstruct free retval
@@ -369,28 +409,41 @@ compileOp (SegOp name params seq_task par_task retvals (SchedulerInfo e sched)) 
   -- Generate the nested segop function if available
   case par_task of
     Just (ParallelTask nested_code) -> do
-      let lexical_nested = lexicalMemoryUsageMC TraverseKernels $ Function Nothing [] params mempty nested_code
+      let lexical_nested = lexicalMemoryUsageMC kernels $ Function Nothing [] params mempty nested_code
       fnpar_task <- generateParLoopFn lexical_nested (name <> "_nested_task") nested_code fstruct free retval
       GC.stm [C.cstm|$id:ftask_name.nested_fn = $id:fnpar_task;|]
     Nothing ->
       GC.stm [C.cstm|$id:ftask_name.nested_fn=NULL;|]
 
+  failure <- GC.failureJump
   let ftask_err = fpar_task <> "_err"
       code =
         [C.citems|int $id:ftask_err = scheduler_prepare_task(&ctx->scheduler, &$id:ftask_name);
                   if ($id:ftask_err != 0) {
                     err = $id:ftask_err;
-                    goto cleanup;
+                    $stm:failure
                   }|]
 
   mapM_ GC.item code
+  GC.stms read_retvals
+
+compileOp :: GC.OpCompiler Multicore s
+compileOp (GetLoopBounds start end) = do
+  GC.stm [C.cstm|$id:start = start;|]
+  GC.stm [C.cstm|$id:end = end;|]
+compileOp (GetTaskId v) =
+  GC.stm [C.cstm|$id:v = subtask_id;|]
+compileOp (GetNumTasks v) =
+  GC.stm [C.cstm|$id:v = info.nsubtasks;|]
+compileOp (SegOp name params seq_task par_task retvals sched) =
+  compileSegOp TraverseKernels name params seq_task par_task retvals sched
 compileOp (ParLoop s' body free) = do
   free_ctypes <- mapM paramToCType free
   let free_args = map paramName free
 
   let lexical = lexicalMemoryUsageMC TraverseKernels $ Function Nothing [] free mempty body
 
-  fstruct <-
+  (fstruct, _) <-
     prepareTaskStruct multicoreDef (s' <> "_parloop_struct") free_args free_ctypes mempty mempty
 
   ftask <- multicoreDef (s' <> "_parloop") $ \s -> do
@@ -406,6 +459,7 @@ compileOp (ParLoop s' body free) = do
         mapM_ GC.item =<< GC.declAllocatedMem
         free_mem <- GC.freeAllocatedMem
         mapM_ GC.item body'
+        mapM_ GC.item =<< GC.errorLabel
         GC.stm [C.cstm|cleanup: {$stms:free_cached $items:free_mem}|]
     pure
       [C.cedecl|static int $id:s(void *args,
@@ -432,6 +486,7 @@ compileOp (ParLoop s' body free) = do
 
   let ftask_err = ftask <> "_err"
       ftask_total = ftask <> "_total"
+  failure <- GC.failureJump
   code' <-
     benchmarkCode
       ftask_total
@@ -439,7 +494,7 @@ compileOp (ParLoop s' body free) = do
                                                            &$id:ftask_name);
                if ($id:ftask_err != 0) {
                  err = $id:ftask_err;
-                 goto cleanup;
+                 $stm:failure
                }|]
 
   mapM_ GC.item code'

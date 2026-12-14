@@ -16,9 +16,10 @@ import Futhark.AD.Derivatives
 import Futhark.AD.Shared
 import Futhark.Analysis.PrimExp.Convert
 import Futhark.Builder
+import Futhark.Error (compilerLimitation)
 import Futhark.IR.SOACS
 import Futhark.Tools
-import Futhark.Util (interleave, splitAt3, unterleave)
+import Futhark.Util (chunks, interleave, splitAt3, unterleave)
 
 zeroExp :: Type -> Exp SOACS
 zeroExp (Prim pt) =
@@ -325,6 +326,11 @@ basicFwd pat aux op = do
     CmpOp {} -> do
       tan_shape <- askShape
       addStm $ Let pat_tan aux $ zeroExp $ Prim Bool `arrayOfShape` tan_shape
+    ConvOp cop _
+      | piecewiseConstant cop -> do
+          tan_shape <- askShape
+          let t = Prim $ snd $ convOpType cop
+          addStm $ Let pat_tan aux $ zeroExp $ t `arrayOfShape` tan_shape
     ConvOp cop x ->
       bindTan pat_tan aux x $ \x_tan ->
         pure $ BasicOp $ ConvOp cop x_tan
@@ -416,7 +422,7 @@ fwdWithAccLambda inputs (Lambda params _ body) = do
   cert_params_tan <- replicateM (length inputs) $ newParam "acc_cert_tan" $ Prim Unit
   acc_params_tan <- zipWithM mkAccParam (map paramName cert_params_tan) inputs
 
-  mkLambda (cert_params <> cert_params_tan <> acc_params <> acc_params_tan) $ do
+  mkLambda (interleave cert_params cert_params_tan <> interleave acc_params acc_params_tan) $ do
     zipWithM_
       insertTan
       (map paramName (cert_params <> acc_params))
@@ -624,6 +630,7 @@ fwdStm stm@(Let pat aux (Apply f args _ _))
                       (FloatType tt', FloatType ft) -> ConvOpExp (FPConv ft tt') e
                       (Bool, FloatType ft) -> ConvOpExp (FToB ft) e
                       (FloatType tt', Bool) -> ConvOpExp (BToF tt') e
+                      (FloatType tt', IntType ft) -> ConvOpExp (SIToFP ft tt') e
                       _ -> error $ "fwdStm.convertTo: " ++ prettyString (f, tt, e_t)
                 where
                   e_t = primExpType e
@@ -631,6 +638,8 @@ fwdStm stm@(Let pat aux (Apply f args _ _))
           bindTanPat pat_tan aux <=< withAnyTans (map fst args) $
             \arg_tans' ->
               foldl1 (~+~) $ zipWith (~*~) (map (convertTo ret) arg_tans') derivs
+  | otherwise =
+      compilerLimitation "Cannot differentiate non-inlined functions."
 fwdStm (Let pat aux (Match ses cases defbody (MatchDec ret ifsort))) = do
   cases' <- slocal' $ mapM (traverse fwdBody) cases
   defbody' <- slocal' $ fwdBody defbody
@@ -668,12 +677,18 @@ fwdStm (Let pat aux (WithAcc inputs lam)) = do
             (lambdaReturnType op_lam)
         pure $ Just (op_lam', nes)
     pure (tan_shape <> shape, arrs_tan, op')
-  pat' <- bundleNewPat pat
+  -- The arrays of each input are followed by those of its tangent. The other
+  -- results are each followed by their tangent.
+  let num_arrs = map (\(_, arrs, _) -> length arrs) inputs
+      (acc_pes, other_pes) = splitAt (sum num_arrs) $ patElems pat
+  acc_pes' <-
+    forM (chunks num_arrs acc_pes) $
+      fmap (uncurry (<>) . unzip) . mapM bundleNew
+  other_pes' <- bundleNewList other_pes
+  let pat' = Pat $ concat acc_pes' <> other_pes'
   lam' <- fwdWithAccLambda inputs lam
   addStm $ Let pat' aux $ WithAcc (interleave inputs inputs_tan) lam'
 fwdStm (Let pat aux (Op soac)) = fwdSOAC pat aux soac
-fwdStm stm =
-  error $ "unhandled forward mode AD for Stm: " ++ prettyString stm ++ "\n" ++ show stm
 
 fwdBody :: Body SOACS -> ADM (Body SOACS)
 fwdBody (Body _ stms res) = buildBody_ $ do

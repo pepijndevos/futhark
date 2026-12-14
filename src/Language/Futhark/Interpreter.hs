@@ -31,6 +31,7 @@ module Language.Futhark.Interpreter
 
     -- * IO
     IOOp,
+    safeIO,
     determineIO,
     doIOOp,
     ioRelativeTo,
@@ -180,6 +181,12 @@ localExts m = do
 
 extEnv :: EvalM Env
 extEnv = valEnv . M.map (Nothing,) <$> getExts
+
+-- | The environment captured by a closure. The existential sizes in scope are
+-- part of it, as the closure may be applied after 'localExts' has discarded
+-- them.
+closureEnv :: Env -> EvalM Env
+closureEnv env = (<> env) <$> extEnv
 
 valueStructType :: ValueType -> StructType
 valueStructType = first $ flip sizeFromInteger mempty . toInteger
@@ -588,20 +595,9 @@ indexesFor start end stride n
     inBounds i = i >= 0 && i < n
 
     slice =
-      case (start, end, stride) of
-        (Just start', _, _) ->
-          let end' = fromMaybe n end
-           in (start', end', fromMaybe 1 stride)
-        (Nothing, Just end', _) ->
-          let start' = 0
-           in (start', end', fromMaybe 1 stride)
-        (Nothing, Nothing, Just stride') ->
-          ( if stride' > 0 then 0 else n - 1,
-            if stride' > 0 then n else -1,
-            stride'
-          )
-        (Nothing, Nothing, Nothing) ->
-          (0, n, 1)
+      let stride' = fromMaybe 1 stride
+          (start_def, end_def) = if stride' > 0 then (0, n) else (n - 1, -1)
+       in (fromMaybe start_def start, fromMaybe end_def end, stride')
 
 -- | 'signum', but with 0 as 1.
 signum' :: (Eq p, Num p) => p -> p
@@ -895,7 +891,7 @@ evalValBinding env name tparams ps ret fbody = do
        in pure binding
     (False, _) ->
       -- A polymorphic function.
-      let binding = TermPoly (Just $ T.BoundV [] ftype) $ \ftype' -> do
+      let binding = TermPoly (Just $ T.BoundV tparams ftype) $ \ftype' -> do
             let resolved =
                   resolveTypeParams (map typeParamName tparams) ftype ftype'
             tparam_env <- evalResolved resolved
@@ -986,7 +982,8 @@ evalAppExp env (LetPat sizes p e body _) = do
       env'' = env' <> i64Env (resolveExistentials (map sizeName sizes) p_t v_s)
   eval env'' body
 evalAppExp env (LetFun (f, _) (tparams, ps, _, Info ret, fbody) body _) = do
-  binding <- evalValBinding env f tparams ps ret fbody
+  fenv <- closureEnv env
+  binding <- evalValBinding fenv f tparams ps ret fbody
   eval (env {envTerm = M.insert f binding $ envTerm env}) body
 evalAppExp env (BinOp (op, _) (Info op_t) (x, Info xext) (y, Info yext) loc)
   | baseName (qualLeaf op) == "&&" = do
@@ -1172,8 +1169,9 @@ eval env (Update src steps v _ loc) = do
 -- that takes an empty tuple '()' as argument!  Zero-parameter lambdas
 -- can never occur in a well-formed Futhark program, but they are
 -- convenient in the interpreter.
-eval env (Lambda ps body _ (Info (RetType _ rt)) _) =
-  evalBinding env [] ps body rt
+eval env (Lambda ps body _ (Info (RetType _ rt)) _) = do
+  env' <- closureEnv env
+  evalBinding env' [] ps body rt
 eval env (OpSection qv (Info t) _) =
   evalTermVar env qv $ toStruct t
 eval env (OpSectionLeft qv _ e (Info (_, _, argext), _) (Info (RetType _ t), _) loc) = do
@@ -1819,7 +1817,8 @@ initialCtx =
               breakOnNaN [x', y'] z
               pure $ ValuePrim z
         _
-          | Just x' <- getAD x,
+          | not (isPrim x && isPrim y),
+            Just x' <- getAD x,
             Just y' <- getAD y,
             Just (z, i') <- msum $ map (`bopDefAD` (x', y', i)) fs -> do
               putCounter i'
@@ -1838,6 +1837,10 @@ initialCtx =
           y' <- valf y
           retf =<< op x' y'
         bopDefAD (_, _, _, dop) (x, y, i) = dop x y i
+        -- The AD operators do not check signedness, so we must not
+        -- fall back to them for ordinary values.
+        isPrim ValuePrim {} = True
+        isPrim _ = False
 
     unopDef fs = fun1 $ \x -> do
       i <- getCounter
@@ -1863,27 +1866,32 @@ initialCtx =
           retf =<< op x'
         unopDefAD' (_, _, _, dop) (x, i) = dop x i
 
-    tbopDef op f = fun1 $ \v -> do
+    -- An operation whose arguments are passed as a tuple.
+    tupleOpDef op f = fun1 $ \v -> do
       i <- getCounter
       case fromTuple v of
-        Just [ValuePrim x, ValuePrim y]
-          | Just x' <- getV x,
-            Just y' <- getV y,
-            Just z <- putV <$> f x' y' -> do
-              breakOnNaN [x, y] z
+        Just xs
+          | Just vs <- mapM getPrim xs,
+            Just z <- putV <$> (f =<< mapM getV vs) -> do
+              breakOnNaN vs z
               pure $ ValuePrim z
-        Just [x, y]
-          | Just x' <- getAD x,
-            Just y' <- getAD y,
-            Right (z, i') <- AD.doOp op [x', y'] i -> do
+          | Just xs' <- mapM getAD xs,
+            Right (z, i') <- AD.doOp op xs' i -> do
               putCounter i'
-              breakOnNaN [adToPrim x', adToPrim y'] $ adToPrim z
+              breakOnNaN (map adToPrim xs') $ adToPrim z
               pure $ putAD z
         _ ->
           bad noLoc mempty . docText $
             "Cannot apply operator to argument"
               <+> dquotes (prettyValue v)
               <> "."
+      where
+        getPrim (ValuePrim x) = Just x
+        getPrim _ = Nothing
+
+    tbopDef op f = tupleOpDef op $ \case
+      [x, y] -> f x y
+      _ -> Nothing
 
     def :: T.Text -> Maybe TermBinding
     def "!" =
@@ -1918,7 +1926,12 @@ initialCtx =
     def "+" = arithOp (`P.Add` P.OverflowWrap) P.FAdd
     def "-" = arithOp (`P.Sub` P.OverflowWrap) P.FSub
     def "*" = arithOp (`P.Mul` P.OverflowWrap) P.FMul
-    def "**" = arithOp P.Pow P.FPow
+    def "**" =
+      Just $
+        bopDef $
+          sintOp P.SPow
+            ++ uintOp P.UPow
+            ++ floatOp P.FPow
     def "/" =
       Just $
         bopDef $
@@ -2005,17 +2018,7 @@ initialCtx =
       | Just (pts, _, f) <- M.lookup s P.primFuns =
           case length pts of
             1 -> Just $ unopDef [(getV, Just . putV, f . pure, adUnOp $ AD.OpFn s)]
-            _ -> Just $
-              fun1 $ \x -> do
-                let getV' (ValuePrim v) = Just v
-                    getV' _ = Nothing
-                case mapM getV' =<< fromTuple x of
-                  Just vs
-                    | Just res <- fmap putV . f =<< mapM getV vs -> do
-                        breakOnNaN vs res
-                        pure $ ValuePrim res
-                  _ ->
-                    error $ "Cannot apply " <> prettyString s ++ " to " <> show x
+            _ -> Just $ tupleOpDef (AD.OpFn s) f
       | "sign_" `T.isPrefixOf` s =
           Just $
             fun1 $ \x ->
@@ -2462,8 +2465,13 @@ initialCtx =
     def fname
       | nameFromText fname `M.member` namesToPrimTypes = Nothing
       | Just op <- determineIO fname =
-          Just $ TermPoly Nothing $ \t ->
-            pure $ ValueFun $ doIO <=< op (evalTypeFully t) <=< force
+          Just $ TermPoly Nothing $ \t -> pure $ case op of
+            IOUnary f ->
+              ValueFun $ doIO <=< f (evalTypeFully t) <=< force
+            IOBinary f ->
+              ValueFun $ \x -> pure $ ValueFun $ \y -> do
+                x' <- force x
+                doIO =<< f (evalTypeFully t) x' y
     def s = error $ "Missing intrinsic: " ++ T.unpack s
 
     tdef :: Name -> Maybe TypeBinding
@@ -2563,23 +2571,22 @@ interpretFunction :: Ctx -> VName -> [V.Value] -> Either T.Text (F ExtOp Value)
 interpretFunction ctx fname vs = do
   let env = ctxEnv ctx
 
-  (ft, mkf) <- case lookupVar (qualName fname) env of
-    Just (TermValue (Just (T.BoundV _ t)) v) -> do
-      ft <- updateType (map valueType vs) t
-      pure (ft, pure v)
-    Just (TermPoly (Just (T.BoundV _ t)) v) -> do
-      ft <- updateType (map valueType vs) t
-      pure (ft, v (structToEval env ft))
+  (T.BoundV tparams t, mkf) <- case lookupVar (qualName fname) env of
+    Just (TermValue (Just bv) v) ->
+      pure (bv, const $ pure v)
+    Just (TermPoly (Just bv) v) ->
+      pure (bv, v . structToEval env)
     _ ->
       Left $ "Unknown function `" <> nameToText (toName fname) <> "`."
 
-  let vs' = map fromDataValue vs
+  ft <- updateType (map valueType vs) t
 
   checkEntryArgs fname vs ft
 
   Right $ runEvalM (ctxImports ctx) $ do
-    f <- mkf
-    foldM (apply noLoc mempty) f vs'
+    checkEntrySizes env (map typeParamName $ filter isSizeParam tparams) t vs
+    f <- mkf ft
+    foldM (apply noLoc mempty) f $ map fromDataValue vs
   where
     updateType (vt : vts) (Scalar (Arrow als pn d pt (RetType dims rt))) = do
       checkInput vt pt
@@ -2589,19 +2596,19 @@ interpretFunction ctx fname vs = do
       Right t
 
     checkInput :: ValueType -> StructType -> Either T.Text ()
-    checkInput (Scalar (Prim vt)) (Scalar (Prim pt))
-      | vt /= pt = badPrim vt pt
-    checkInput (Array _ _ (Prim vt)) (Array _ _ (Prim pt))
-      | vt /= pt = badPrim vt pt
-    checkInput vArr@(Array _ (F.Shape vd) _) pArr@(Array _ (F.Shape pd) _)
-      | length vd /= length pd = badDim vArr pArr
-      | not . and $ zipWith sameShape vd pd = badDim vArr pArr
+    checkInput vt pt
+      | Scalar (Prim vpt) <- elemType vt,
+        Scalar (Prim ppt) <- elemType pt',
+        vpt /= ppt =
+          badPrim vpt ppt
+      | arrayRank vt /= arrayRank pt' =
+          badDim vt pt
+      | otherwise =
+          Right ()
       where
-        sameShape :: Int64 -> Size -> Bool
-        sameShape shape0 (IntLit shape1 _ _) = fromIntegral shape0 == shape1
-        sameShape _ _ = True
-    checkInput _ _ =
-      Right ()
+        pt' = expandType (ctxEnv ctx) pt
+
+    elemType t = stripArray (arrayRank t) t
 
     badPrim vt pt =
       Left . docText $
@@ -2612,9 +2619,50 @@ interpretFunction ctx fname vs = do
           <+> align (pretty vt)
 
     badDim vd pd =
-      Left . docText $
-        "Invalid argument dimensions."
-          </> "Expected:"
-          <+> align (pretty pd)
-          </> "Got:     "
-          <+> align (pretty vd)
+      Left $ invalidDimensions vd pd
+
+invalidDimensions :: ValueType -> StructType -> T.Text
+invalidDimensions vt pt =
+  docText $
+    "Invalid argument dimensions."
+      </> "Expected:"
+      <+> align (pretty pt)
+      </> "Got:     "
+      <+> align (pretty vt)
+
+-- | Check that the arguments of an entry point have the sizes required by its
+-- parameter types. A size parameter takes its value from the first dimension
+-- that is just that size parameter, and a named parameter from its argument.
+checkEntrySizes :: Env -> [VName] -> StructType -> [V.Value] -> EvalM ()
+checkEntrySizes env sparams t vs =
+  forM_ dims $ \(pt, vt, SizeClosure denv e, x) -> do
+    y <- asInt64 <$> eval (i64Env sizes <> denv) e
+    when (x /= y) . liftF . ExtOpError . InterpreterError $
+      invalidDimensions vt pt
+  where
+    -- Pair every parameter with its argument.
+    params = zip (paramsOf t) vs
+
+    -- Environment containing a binding for every named parameter in the type.
+    named_env =
+      valEnv . M.fromList $ do
+        ((Named k, _), v) <- params
+        pure (k, (Nothing, fromDataValue v))
+
+    dims = do
+      ((_, pt), v) <- params
+      let vt = valueType v
+      (d, x) <-
+        zip
+          (shapeDims $ arrayShape $ expandType (named_env <> env) pt)
+          (shapeDims $ arrayShape vt)
+      pure (pt, vt, d, x)
+
+    sizes =
+      M.fromList . reverse $ do
+        (_, _, SizeClosure _ (Var (QualName [] v) _ _), x) <- dims
+        guard $ v `elem` sparams
+        pure (v, x)
+
+    paramsOf (Scalar (Arrow _ pn _ pt (RetType _ rt))) = (pn, pt) : paramsOf (toStruct rt)
+    paramsOf _ = []

@@ -38,6 +38,7 @@ import Futhark.CodeGen.ImpGen
 import Futhark.Error
 import Futhark.IR.MCMem
 import Futhark.Transform.Rename
+import Futhark.Util (nubOrd, takeLast)
 import Prelude hiding (quot, rem)
 
 -- | Is there an atomic t'BinOp' corresponding to this t'BinOp'?
@@ -107,13 +108,15 @@ getIterationDomain _ space = do
     _ -> pure $ product $ init ns_64
 
 -- When the SegRed's return value is a scalar
--- we perform a call by value-result in the segop function
+-- we perform a call by value-result in the segop function.  Several
+-- array results may reside in the same memory block (e.g. after
+-- short-circuiting), so the parameters are deduplicated.
 getReturnParams :: Pat LetDecMem -> SegOp () MCMem -> MulticoreGen [Imp.Param]
 getReturnParams pat SegRed {} =
   -- It's a good idea to make sure any prim values are initialised, as
   -- we will load them (redundantly) in the task code, and
   -- uninitialised values are UB.
-  fmap concat . forM (patElems pat) $ \pe -> do
+  fmap (nubOrd . concat) . forM (patElems pat) $ \pe -> do
     case patElemType pe of
       Prim pt -> patElemName pe <~~ ValueExp (blankPrimValue pt)
       _ -> pure ()
@@ -149,6 +152,7 @@ isLoadBalanced :: Imp.MCCode -> Bool
 isLoadBalanced (a Imp.:>>: b) = isLoadBalanced a && isLoadBalanced b
 isLoadBalanced (Imp.For _ _ a) = isLoadBalanced a
 isLoadBalanced (Imp.If _ a b) = isLoadBalanced a && isLoadBalanced b
+isLoadBalanced (Imp.OnFailure a b) = isLoadBalanced a && isLoadBalanced b
 isLoadBalanced Imp.While {} = False
 isLoadBalanced (Imp.Op (Imp.ParLoop _ code _)) = isLoadBalanced code
 isLoadBalanced (Imp.Op (Imp.ForEachActive _ a)) = isLoadBalanced a
@@ -266,16 +270,8 @@ extractVectorLane j code = do
   let ut_exp = untyped j
   code' <- code
   case code' of
-    Imp.SetScalar vname e -> do
-      typ <- lookupType vname
-      case typ of
-        -- ISPC v1.17 does not support extract on f16 yet..
-        -- Thus we do this stupid conversion to f32
-        Prim (FloatType Float16) -> do
-          tv :: TV Float <- dPrim "hack_extract_f16"
-          emit $ Imp.SetScalar (tvVar tv) e
-          emit $ Imp.Op $ Imp.ExtractLane vname (untyped $ tvExp tv) ut_exp
-        _ -> emit $ Imp.Op $ Imp.ExtractLane vname e ut_exp
+    Imp.SetScalar vname e ->
+      emit $ Imp.Op $ Imp.ExtractLane vname e ut_exp
     _ ->
       emit code'
 
@@ -331,6 +327,14 @@ renameHistOpLambda hist_ops =
     lam' <- renameLambda lam
     pure $ HistOp w rf dest neutral shape lam'
 
+-- | Declare the parameters of a binary operator, and bind its operands (its
+-- last parameters) to the given values, each read at the given indices.
+bindOperands :: Lambda MCMem -> [(SubExp, [Imp.TExp Int64])] -> MulticoreGen ()
+bindOperands lam operands = do
+  dLParams $ lambdaParams lam
+  forM_ (zip (takeLast (length operands) (lambdaParams lam)) operands) $
+    \(p, (v, v_is)) -> copyDWIMFix (paramName p) [] v v_is
+
 -- | Locking strategy used for an atomic update.
 data Locking = Locking
   { -- | Array containing the lock.
@@ -348,9 +352,10 @@ data Locking = Locking
   }
 
 -- | A function for generating code for an atomic update.  Assumes
--- that the bucket is in-bounds.
+-- that the bucket is in-bounds.  The operands are given with the indices at
+-- which they are read.
 type DoAtomicUpdate rep r =
-  [VName] -> [Imp.TExp Int64] -> MulticoreGen ()
+  [VName] -> [Imp.TExp Int64] -> [(SubExp, [Imp.TExp Int64])] -> MulticoreGen ()
 
 -- | The mechanism that will be used for performing the atomic update.
 -- Approximates how efficient it will be.  Ordered from most to least
@@ -369,7 +374,8 @@ atomicUpdateLocking ::
 atomicUpdateLocking atomicBinOp lam
   | Just ops_and_ts <- lamIsBinOp lam,
     all (\(_, t, _, _) -> supportedPrims $ primBitSize t) ops_and_ts =
-      primOrCas ops_and_ts $ \arrs bucket ->
+      primOrCas ops_and_ts $ \arrs bucket operands -> do
+        bindOperands lam operands
         -- If the operator is a vectorised binary operator on 32-bit values,
         -- we can use a particularly efficient implementation. If the
         -- operator has an atomic implementation we use that, otherwise it
@@ -399,12 +405,13 @@ atomicUpdateLocking atomicBinOp lam
 atomicUpdateLocking _ op
   | [Prim t] <- lambdaReturnType op,
     [xp, _] <- lambdaParams op,
-    supportedPrims (primBitSize t) = AtomicCAS $ \[arr] bucket -> do
+    supportedPrims (primBitSize t) = AtomicCAS $ \[arr] bucket operands -> do
+      bindOperands op operands
       old <- dPrimS "old" t
       atomicUpdateCAS t arr old bucket (paramName xp) $
         compileBody' [xp] $
           lambdaBody op
-atomicUpdateLocking _ op = AtomicLocking $ \locking arrs bucket -> do
+atomicUpdateLocking _ op = AtomicLocking $ \locking arrs bucket operands -> do
   old <- dPrim "old"
   continue <- dPrimVol "continue" int32 (0 :: Imp.TExp Int32)
 
@@ -437,9 +444,11 @@ atomicUpdateLocking _ op = AtomicLocking $ \locking arrs bucket -> do
             (tvVar continue)
             (untyped (lockingToUnlock locking))
 
-  -- Preparing parameters. It is assumed that the caller has already
-  -- filled the arr_params. We copy the current value to the
-  -- accumulator parameters.
+  -- Preparing parameters. We bind the operands, and copy the current value to
+  -- the accumulator parameters. The operands are bound only once the lock is
+  -- held, because the operands of an accumulator operator may be stored in
+  -- memory shared by all updates of the same bucket (see 'onYParam' in
+  -- "Futhark.Pass.ExplicitAllocations").
   let (acc_params, _arr_params) = splitAt (length arrs) $ lambdaParams op
       bind_acc_params =
         everythingVolatile $
@@ -462,10 +471,13 @@ atomicUpdateLocking _ op = AtomicLocking $ \locking arrs bucket -> do
   sWhile (tvExp continue .==. 0) $ do
     try_acquire_lock
     sUnless (lock_acquired .==. 0) $ do
-      dLParams acc_params
+      bindOperands op operands
       bind_acc_params
-      op_body
-      do_hist
+      -- A thread whose operator fails must still release the lock, or other
+      -- threads would wait for it forever.
+      update <- collect $ op_body >> do_hist
+      on_failure <- collect release_lock
+      emit $ Imp.OnFailure update on_failure
       release_lock
   where
     writeArray bucket arr val = copyDWIMFix arr bucket val []

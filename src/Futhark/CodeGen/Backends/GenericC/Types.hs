@@ -56,7 +56,7 @@ prepareNewMem arr space shape pt = do
     [C.cexp|$exp:arr->mem|]
     [C.cexp|$exp:arr_size * $int:(primByteSize pt::Int)|]
     space
-    [C.cstm|err = 1;|]
+    (pure [C.cstm|err = 1;|])
 
 arrayLibraryFunctions ::
   Publicness ->
@@ -94,15 +94,18 @@ arrayLibraryFunctions pub space pt signed rank = do
 
   new_body <- collect $ do
     prepareNewMem [C.cexp|arr|] space shape pt
-    copy
-      CopyNoBarrier
-      [C.cexp|arr->mem.mem|]
-      [C.cexp|0|]
-      space
-      [C.cexp|(const unsigned char*)data|]
-      [C.cexp|0|]
-      DefaultSpace
-      [C.cexp|((size_t)$exp:arr_size) * $int:(primByteSize pt::Int)|]
+    copy_items <-
+      collect $
+        copy
+          CopyNoBarrier
+          [C.cexp|arr->mem.mem|]
+          [C.cexp|0|]
+          space
+          [C.cexp|(const unsigned char*)data|]
+          [C.cexp|0|]
+          DefaultSpace
+          [C.cexp|((size_t)$exp:arr_size) * $int:(primByteSize pt::Int)|]
+    stm [C.cstm|if (err == 0) { $items:copy_items }|]
 
   new_raw_body <- collect $ do
     resetMem [C.cexp|arr->mem|] space
@@ -111,7 +114,7 @@ arrayLibraryFunctions pub space pt signed rank = do
       let dim_s = "dim" ++ show i
        in stm [C.cstm|arr->shape[$int:i] = $id:dim_s;|]
 
-  free_body <- collect $ unRefMem [C.cexp|arr->mem|] space
+  free_body <- collect $ unRefMem [C.cexp|arr->mem|] space $ pure [C.cstm|ret = 1;|]
 
   values_body <-
     collect $
@@ -221,9 +224,10 @@ arrayLibraryFunctions pub space pt signed rank = do
           }
 
           int $id:free_array($ty:ctx_ty *ctx, $ty:array_type *arr) {
+            int ret = 0;
             $items:(criticalSection ops free_body)
             free(arr);
-            return 0;
+            return ret;
           }
 
           int $id:values_array($ty:ctx_ty *ctx, $ty:array_type *arr, $ty:pt' *data) {
@@ -601,15 +605,18 @@ recordArrayIndexFunction space _types desc rank elemtype vds = do
           stm [C.cstm|v->$id:(tupleField j) = malloc(sizeof(*v->$id:(tupleField j)));|]
           prepareNewMem [C.cexp|v->$id:(tupleField j)|] space shape pt
           -- Now we can copy into the freshly allocated memory.
-          copy
-            CopyNoBarrier
-            [C.cexp|v->$id:(tupleField j)->mem.mem|]
-            [C.cexp|0|]
-            space
-            [C.cexp|arr->$id:(tupleField j)->mem.mem|]
-            (indexExp pt r [C.cexp|arr->$id:(tupleField j)->shape|])
-            space
-            $ cproduct ([C.cexp|$int:(primByteSize pt::Int)|] : shape)
+          copy_items <-
+            collect
+              $ copy
+                CopyNoBarrier
+                [C.cexp|v->$id:(tupleField j)->mem.mem|]
+                [C.cexp|0|]
+                space
+                [C.cexp|arr->$id:(tupleField j)->mem.mem|]
+                (indexExp pt r [C.cexp|arr->$id:(tupleField j)->shape|])
+                space
+              $ cproduct ([C.cexp|$int:(primByteSize pt::Int)|] : shape)
+          stm [C.cstm|if (err == 0) { $items:copy_items }|]
 
 recordArraySetFunction ::
   Space ->

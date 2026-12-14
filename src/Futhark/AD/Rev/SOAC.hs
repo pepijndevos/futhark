@@ -129,13 +129,19 @@ vjpSOAC ops pat _aux (Screma w as form) m
         redomapToMapAndReduce pat (w, reds, map_lam, as)
       vjpStm ops mapstm $ vjpStm ops redstm m
 
--- Differentiating Scanomaps
+-- Differentiating Maposcanomaps
 vjpSOAC ops pat _aux (Screma w as form) m
-  | Just (scans, map_lam) <-
-      isScanomapSOAC form = do
-      (mapstm, scanstm) <-
-        scanomapToMapAndScan pat (w, scans, map_lam, as)
-      vjpStm ops mapstm $ vjpStm ops scanstm m
+  | Just (post_lam, scans, map_lam) <- isMaposcanomapSOAC form = do
+      (mapstm, scanstm, post_stm) <-
+        maposcanomapToMapScanAndMap pat (w, post_lam, scans, map_lam, as)
+      vjpStm ops mapstm $ vjpStm ops scanstm $ vjpStm ops post_stm m
+
+-- Split Scremas with both scans and reductions
+vjpSOAC ops pat aux (Screma w as form) m
+  | not $ null $ scremaScans form,
+    not $ null $ scremaReduces form = do
+      stms <- collectStms_ $ auxing aux $ dissectScrema pat w form as
+      foldr (vjpStm ops) m stms
 
 -- Get rid of post-lambdas
 vjpSOAC ops pat aux (Screma w as form) m

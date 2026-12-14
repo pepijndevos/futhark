@@ -49,6 +49,8 @@ jobs:
       with:
         backend: opencl
         system: MI100
+        # See the test-hip job in main.yml.
+        wrapper: numactl --membind=0,1
 
   benchmark-MI100-hip:
     runs-on: MI100
@@ -65,6 +67,8 @@ jobs:
       with:
         backend: hip
         system: MI100
+        # See the test-hip job in main.yml.
+        wrapper: numactl --membind=0,1
 
   benchmark-A100:
     runs-on: hendrix
@@ -79,12 +83,14 @@ jobs:
       with:
         backend: opencl
         system: A100
-        slurm-options: -p gpu --mem=48G  --gres=gpu:a100:1 --job-name=fut-opencl-A100 --exclude=hendrixgpu14fl
+        slurm-options: -p gpu --mem=48G  --gres=gpu:a100:1 --job-name=fut-opencl-A100
+        exclude: hendrixgpu04fl,hendrixgpu14fl
     - uses: ./.github/actions/benchmark
       with:
         backend: cuda
         system: A100
-        slurm-options: -p gpu --mem=48G --gres=gpu:a100:1 --job-name=fut-cuda-A100 --exclude=hendrixgpu14fl
+        slurm-options: -p gpu --mem=48G --gres=gpu:a100:1 --job-name=fut-cuda-A100
+        exclude: hendrixgpu04fl,hendrixgpu14fl
 
   benchmark-results:
     runs-on: ubuntu-24.04

@@ -257,7 +257,7 @@ scanStage1 scan_out map_out num_tblocks tblock_size space scans kbody = do
                           to' = sExt64 to + tvExp chunk_offset
                        in f from' to'
 
-              sOp $ Imp.ErrorSync fence
+              sOp $ Imp.ErrorSync fence mempty
 
               -- We need to avoid parameter name clashes.
               scan_op_renamed <- renameLambda scan_op
@@ -386,7 +386,7 @@ scanStage2 scan_out stage1_num_threads elems_per_group stage1_num_tblocks stage2
               -- reload carry (xParams) from the scan output written by the
               -- previous chunk.  Thread 0 reads the last element of the
               -- previous chunk, unless a segment boundary falls between the
-              -- chunks.
+              -- chunks, or that element is out of bounds.
               when use_global_carry $ do
                 crosses_seg <-
                   dPrimVE "crosses_seg" $
@@ -394,7 +394,11 @@ scanStage2 scan_out stage1_num_threads elems_per_group stage1_num_tblocks stage2
                       Nothing -> false
                       Just f -> f prev_chunk_last (prev_chunk_last + 1)
                 sIf
-                  (chunk_id .>. 0 .&&. kernelLocalThreadId constants .==. 0 .&&. bNot crosses_seg)
+                  ( (chunk_id .>. 0)
+                      .&&. (kernelLocalThreadId constants .==. 0)
+                      .&&. (prev_chunk_last .<. product dims')
+                      .&&. bNot crosses_seg
+                  )
                   ( do
                       let carry_is = unflattenIndex dims' prev_chunk_last
                       forM_ (zip scan_x_params pes) $ \(p, pe) ->
@@ -425,7 +429,7 @@ scanStage2 scan_out stage1_num_threads elems_per_group stage1_num_tblocks stage2
                   \(arr, se) ->
                     copyDWIMFix arr [localArrayIndex constants] se []
 
-              sOp $ Imp.ErrorSync fence
+              sOp $ Imp.ErrorSync fence mempty
 
               -- crossesSegment' maps block-local thread IDs to element
               -- indices, adjusting for the current chunk offset.
@@ -575,8 +579,9 @@ scanStage3 pat scan_out map_out num_tblocks tblock_size elems_per_group crossesS
                     (Var $ paramName p)
                     []
 
-      sOp $ Imp.Barrier Imp.FenceLocal
-
+      -- Each thread reads only the elements it wrote itself, so no barrier is
+      -- needed, and a failure must be able to reach the 'Imp.ErrorSync' at the
+      -- end of the iteration without passing one.
       if isIdentityPostOp post_op
         then pure ()
         else do
@@ -607,8 +612,6 @@ scanStage3 pat scan_out map_out num_tblocks tblock_size elems_per_group crossesS
                   forM_ (zip (patElems pat) res) $ \(pe, subexp) ->
                     copyDWIMFix (patElemName pe) (map Imp.le64 gtids) subexp []
 
-      sOp $ Imp.Barrier Imp.FenceGlobal
-
 isIdentityPostOp :: SegPostOp rep -> Bool
 isIdentityPostOp post_op =
   map resSubExp (bodyResult (lambdaBody lam))
@@ -636,12 +639,15 @@ compileSegScan pat lvl space ts scans kbody post_op = do
 
   -- The stage-2 block size is a tunable/user-settable parameter.  It
   -- is independent of stage1_num_tblocks so the autotuner can treat
-  -- it as a fixed knob.
+  -- it as a fixed knob.  It may not exceed the number of stage-1
+  -- threads, because the memory of array-typed operator parameters
+  -- is allocated for that many threads.
   stage2_tblock_size_param <- getSize "segscan_stage2_tblock_size" SizeThreadBlock
   stage2_tblock_size <-
     fmap (Imp.Count . tvSize) $
       dPrimV "stage2_tblock_size" $
-        tvExp stage2_tblock_size_param
+        sMin64 (tvExp stage2_tblock_size_param) $
+          pe64 (unCount (kAttrNumBlocks attrs)) * pe64 (unCount (kAttrBlockSize attrs))
 
   let shpT op = (segBinOpShape op,) <$> lambdaReturnType (segBinOpLambda op)
       scan_ts = concatMap shpT scans

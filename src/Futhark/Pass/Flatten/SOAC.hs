@@ -838,12 +838,13 @@ onMapInputArrMultiDim lvl old_segments w env inps ws ws_O ws_data p arr = do
 
 flattenMapForInBlock ::
   FlattenOps ->
+  SegLevel ->
   Pat Type ->
   SubExp ->
   [VName] ->
   Lambda SOACS ->
   FlattenM ()
-flattenMapForInBlock ops pat w arrs map_lam = do
+flattenMapForInBlock ops lvl pat w arrs map_lam = do
   scope <- askScope
   lam <- preprocessLambda (castScope scope) map_lam
   let arrs' = zipWith MapArray arrs $ map paramType (lambdaParams lam)
@@ -851,7 +852,7 @@ flattenMapForInBlock ops pat w arrs map_lam = do
         distributeMapWith ops' scope pat [w] arrs' lam
   transformDistributed ops' mempty [w] distributed
   where
-    ops' = atSegLevel inBlockSegLevel ops
+    ops' = atSegLevel lvl ops
 
 resultMapMode :: InnerMapMode -> DistInputs -> Type -> InnerMapMode
 resultMapMode SingleDim _ _ = SingleDim
@@ -1116,7 +1117,7 @@ transformMap ::
 transformMap ops attrs [] _env _inps pat w arrs map_lam = do
   -- Top-level map (no enclosing segments). Preprocess the body and then
   -- propagate the attributes onto it, so they influence how the body is
-  -- versioned (e.g. only_inner reaching a Screma produced by interchanging a
+  -- versioned (e.g. only_full reaching a Screma produced by interchanging a
   -- 'sequential_outer' loop). Order matters: preprocessing may rewrite a body
   -- statement, so propagating first would lose the attributes on the rewritten
   -- form. XXX: this is arguably a bug in preprocessing.
@@ -1895,10 +1896,10 @@ flattenHist ops segments env inps res (_pat, aux) (w, hist_inputs, hist_ops0, bu
         liftSubExpRegular lvl segments inps env expectedShape (Var hist_inp)
       hist_ops' <- forM hist_ops $ \(Futhark.IR.SOACS.HistOp num_bins rf dests nes op) -> do
         nes' <- mapM (readNeutral segments env inps) nes
-        let rr (DistType _ _ t) = t
-        let ts = map (rr . distResType) res
-        let expectedShapes = map (\t -> segmentsShape segments <> arrayShape t) ts
-        dests' <- mapM (\(shape, var) -> liftSubExpRegular lvl segments inps env shape (Var var)) (zip expectedShapes dests)
+        dests' <- forM dests $ \dest -> do
+          t <- lookupInputType inps dest
+          let expectedShape = segmentsShape segments <> arrayShape t
+          liftSubExpRegular lvl segments inps env expectedShape (Var dest)
         pure $ Futhark.IR.SOACS.HistOp num_bins rf dests' nes' op
       let free = freeIn bucket_fun
       let isDest = flip elem $ concatMap Futhark.IR.SOACS.histDest hist_ops'

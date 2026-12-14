@@ -36,10 +36,9 @@ ruleMatch _ pat _ (cond, cases, defbody, ifdec)
   | (impossible, cases') <- partition (caseNeverMatches cond) cases,
     not $ null impossible =
       Simplify $ letBind pat $ Match cond cases' defbody ifdec
--- Find new default case.
+-- Find new default case. Cases after it can never be reached.
 ruleMatch _ pat _ (cond, cases, _, ifdec)
-  | (always_matches, cases') <- partition (caseAlwaysMatches cond) cases,
-    new_default : _ <- reverse always_matches =
+  | (cases', new_default : _) <- break (caseAlwaysMatches cond) cases =
       Simplify $ letBind pat $ Match cond cases' (caseBody new_default) ifdec
 -- Remove caseless match.
 ruleMatch _ pat aux (_, [], defbody, _) = Simplify $ do
@@ -148,10 +147,10 @@ hoistBranchInvariant _ pat _ (cond, cases, defbody, MatchDec ret ifsort) =
         then Skip
         else Simplify $ do
           ctx_fixes <- sequence hoistings
-          let onCase (Case vs body) case_res = Case vs $ body {bodyResult = case_res}
-              cases' = zipWith onCase cases $ transpose case_reses_tr
-              defbody' = defbody {bodyResult = defbody_res'}
+          let onCase (Case vs body) case_res = Case vs <$> mkBodyM (bodyStms body) case_res
               ret' = foldr (uncurry fixExt) ts ctx_fixes
+          cases' <- zipWithM onCase cases $ transpose case_reses_tr
+          defbody' <- mkBodyM (bodyStms defbody) defbody_res'
           -- We may have to add some reshapes if we made the type
           -- less existential.
           cases'' <- mapM (traverse $ reshapeBodyResults $ map extTypeOf ret') cases'

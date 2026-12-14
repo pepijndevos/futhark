@@ -9,10 +9,9 @@ module Futhark.Pass.Flatten.Intrablock
 where
 
 import Control.Monad
-import Control.Monad.RWS
-import Control.Monad.Writer
+import Data.Bitraversable
 import Data.Map qualified as M
-import Data.Set qualified as S
+import Data.Maybe
 import Futhark.Analysis.PrimExp.Convert
 import Futhark.IR.GPU hiding (HistOp)
 import Futhark.IR.SOACS
@@ -21,7 +20,6 @@ import Futhark.Pass.Flatten.Distribute
 import Futhark.Pass.Flatten.General
 import Futhark.Pass.Flatten.PreProcess (preprocessLambda)
 import Futhark.Tools
-import Futhark.Transform.FirstOrderTransform qualified as FOT
 import Futhark.Transform.Rename
 import Futhark.Transform.ToGPU
 import Prelude hiding (log)
@@ -32,15 +30,14 @@ intraMinInnerPar :: Int64
 intraMinInnerPar = 32
 
 data IntrablockResult = IntrablockResult
-  { intraMinPar :: SubExp,
-    intraAvailPar :: SubExp,
-    intraThreadBlockSize :: SubExp,
+  { intraAvailPar :: SubExp,
     intraPreludeStms :: Stms GPU,
     intraKernelStms :: Stms GPU,
     intraResultNames :: [VName]
   }
 
 type InBlockMapTransformer =
+  SegLevel ->
   Pat Type ->
   SubExp ->
   [VName] ->
@@ -51,50 +48,14 @@ foldBinOp' :: (MonadBuilder m) => BinOp -> [SubExp] -> m (Exp (Rep m))
 foldBinOp' _ [] = eSubExp $ intConst Int64 1
 foldBinOp' bop (x : xs) = foldBinOp bop x xs
 
--- | Extract the intra-block parallelism used by the body.
-findParallelism :: KernelBody GPU -> [[SubExp]]
-findParallelism = S.toList . execWriter . onKernelBody
-  where
-    onKernelBody = mapM_ onStm . bodyStms
-    onBody = mapM_ onStm . bodyStms
-    onStm stm = walkExpM walker $ stmExp stm
-    walker =
-      (identityWalker @GPU)
-        { walkOnBody = const onBody,
-          walkOnOp = onOp
-        }
-    onOp (SegOp op) = do
-      tell $ S.singleton $ segSpaceDims $ segSpace op
-      onKernelBody $ segBody op
-    onOp _ = pure ()
+computeAvailablePar :: [([SubExp], SegVirt)] -> FlattenM SubExp
+computeAvailablePar wss = do
+  let prod = letSubExp "one_intra_par" <=< foldBinOp' (Mul Int64 OverflowUndef)
+  ws <- mapM (bitraverse prod pure) $ filter (not . null . fst) wss
 
-computeThreadBlockSize :: [[SubExp]] -> [[SubExp]] -> FlattenM (SubExp, SubExp)
-computeThreadBlockSize wss_min wss_avail = do
-  ws_min <-
-    mapM (letSubExp "one_intra_par_min" <=< foldBinOp' (Mul Int64 OverflowUndef)) $
-      filter (not . null) wss_min
-  ws_avail <-
-    mapM (letSubExp "one_intra_par_avail" <=< foldBinOp' (Mul Int64 OverflowUndef)) $
-      filter (not . null) wss_avail
-
-  -- The amount of parallelism available *in the worst case* is
-  -- equal to the smallest parallel loop, or *at least* 1.
-  intra_avail_par <-
-    letSubExp "intra_avail_par" =<< foldBinOp' (SMin Int64) ws_avail
-
-  tblock_size <- newVName "computed_tblock_size"
-  -- The group size is either the maximum of the minimum parallelism
-  -- exploited, or the desired parallelism (bounded by the max group
-  -- size) in case there is no minimum.
-  letBindNames [tblock_size]
-    =<< if null ws_min
-      then
-        eBinOp
-          (SMin Int64)
-          (eSubExp =<< letSubExp "max_tblock_size" (Op $ SizeOp $ GetSizeMax SizeThreadBlock))
-          (eSubExp intra_avail_par)
-      else foldBinOp' (SMax Int64) ws_min
-  pure (intra_avail_par, Var tblock_size)
+  -- The amount of parallelism available *in the worst case* is equal to the
+  -- smallest parallel loop.
+  letSubExp "intra_avail_par" =<< foldBinOp' (SMin Int64) (map fst ws)
 
 -- | Check whether this result is actually something that is acceptable to use:
 -- the parallel dimensions must all be bound outside the kernel, as nonuniform
@@ -153,21 +114,22 @@ intrablockParallelise map_in_block segments env inps dist_res _pat aux w arrs la
         <*> pure result_ts
 
   let new_segments = segments <> pure w
-      wss = findParallelism kbody
+      wss = segOpParallelism kbody
 
-  noNonuniformPar (freeIn wss) $ do
-    ((intra_avail_par, tblock_size, kspace, num_tblocks), prelude_stms) <-
+  noNonuniformPar (freeIn $ map fst wss) $ do
+    ((intra_avail_par, kspace), prelude_stms) <-
       collectStms $ do
-        num_tblocks <-
-          letSubExp "intra_num_tblocks"
-            =<< foldBinOp' (Mul Int64 OverflowUndef) new_segments
-        (intra_avail_par, tblock_size) <- computeThreadBlockSize wss wss
+        intra_avail_par <- computeAvailablePar wss
         gtids <- mapM (const $ newVName "gtid") new_segments
         kspace <- mkSegSpace $ zip gtids new_segments
-        pure (intra_avail_par, tblock_size, kspace, num_tblocks)
+        pure (intra_avail_par, kspace)
 
+    let scope =
+          scopeOfSegSpace kspace
+            <> scopeOf input_prelude_stms
+            <> scopeOf prelude_stms
     read_input_stms <-
-      collectStms_ . localScope (scopeOfSegSpace kspace <> scopeOf input_prelude_stms <> scopeOf prelude_stms) $ do
+      collectStms_ . localScope scope $ do
         let SegSpace _ gtids_and_dims = kspace
             full_is = map (Var . fst) gtids_and_dims
             outer_is = take (segmentsRank segments) full_is
@@ -176,15 +138,12 @@ intrablockParallelise map_in_block segments env inps dist_res _pat aux w arrs la
 
     let kbody' = kbody {bodyStms = read_input_stms <> bodyStms kbody}
         rts = map (length new_segments `stripArray`) result_ts
-        grid = KernelGrid (Count num_tblocks) (Count tblock_size)
-        lvl = SegBlock SegNoVirt (Just grid)
+        lvl = SegBlock SegVirt Nothing
         kstm = Let nested_pat aux $ Op $ SegOp $ SegMap lvl kspace rts kbody'
 
     pure $
       IntrablockResult
-        { intraMinPar = intra_avail_par,
-          intraAvailPar = intra_avail_par,
-          intraThreadBlockSize = tblock_size,
+        { intraAvailPar = intra_avail_par,
           intraPreludeStms = input_prelude_stms <> prelude_stms,
           intraKernelStms = oneStm kstm,
           intraResultNames = patNames nested_pat
@@ -250,10 +209,14 @@ intrablockWithAccInput map_in_block (shape, arrs, Just (lam, nes)) = do
   lam' <- intrablockLambda map_in_block lam
   pure (shape, arrs, Just (lam', nes))
 
+bindPatToRes :: Pat Type -> [VName] -> FlattenM ()
+bindPatToRes pat res = forM_ (zip (patNames pat) res) $ \(pe_v, v) ->
+  letBindNames [pe_v] $ BasicOp $ SubExp $ Var v
+
 intrablockStm :: InBlockMapTransformer -> Stm SOACS -> FlattenM ()
 intrablockStm map_in_block stm@(Let pat aux e) = do
   scope <- askScope
-  let lvl = SegThreadInBlock SegNoVirt
+  let lvl = SegThreadInBlock SegVirt
 
   case e of
     Loop merge form loopbody ->
@@ -270,28 +233,19 @@ intrablockStm map_in_block stm@(Let pat aux e) = do
       inputs' <- mapM (intrablockWithAccInput map_in_block) inputs
       lam' <- intrablockLambda map_in_block lam
       certifying (stmAuxCerts aux) . letBind pat $ WithAcc inputs' lam'
-    Op soac
-      | "sequential_outer" `inAttrs` stmAuxAttrs aux ->
-          intrablockStms map_in_block . fmap (certify (stmAuxCerts aux))
-            =<< runBuilder_ (FOT.transformSOAC pat soac)
     Op (Screma w arrs form)
       | Just lam <- isMapSOAC form ->
-          map_in_block pat w arrs lam
+          map_in_block lvl pat w arrs lam
     Op (Screma w arrs form)
       | Just (post_lam, scans, mapfun) <- isMaposcanomapSOAC form,
-        -- FIXME: Futhark.CodeGen.ImpGen.GPU.Block.compileGroupOp
+        -- FIXME: Futhark.CodeGen.ImpGen.GPU.Block.compileBlockScan
         -- cannot handle multiple scan operators yet.
         Scan scanfun nes <- singleScan scans -> do
           let scanfun' = soacsLambdaToGPU scanfun
               mapfun' = soacsLambdaToGPU mapfun
               post_op = soacsLambdaToGPU post_lam
-          scan_res <- certifying (stmAuxCerts aux) $ genUniformSegScanomapWithPost lvl (pure w) "intra_maposcanomap" scanfun' mempty nes post_op mapfun' arrs (const $ pure ())
-          zipWithM_
-            ( \pe v ->
-                letBindNames [patElemName pe] $ BasicOp $ SubExp $ Var v
-            )
-            (patElems pat)
-            scan_res
+          bindPatToRes pat <=< certifying (stmAuxCerts aux) $
+            genUniformSegScanomapWithPost lvl (pure w) "intra_maposcanomap" scanfun' mempty nes post_op mapfun' arrs (const $ pure ())
     Op (Screma w arrs form)
       | Just (reds, map_lam) <- isRedomapSOAC form -> do
           let onRed red =
@@ -302,15 +256,8 @@ intrablockStm map_in_block stm@(Let pat aux e) = do
                  in Reduce comm (soacsLambdaToGPU red_lam) (redNeutral red)
               reds_gpu = map onRed reds
               map_lam' = soacsLambdaToGPU map_lam
-          (red_res, stms) <- runBuilder (genUniformSegRed lvl "intra_redomap" (pure w) reds_gpu mempty map_lam' arrs (const $ pure ()))
-          certifying (stmAuxCerts aux) $ do
-            addStms stms
-            zipWithM_
-              ( \pe v ->
-                  letBindNames [patElemName pe] $ BasicOp $ SubExp $ Var v
-              )
-              (patElems pat)
-              red_res
+          bindPatToRes pat <=< certifying (stmAuxCerts aux) $
+            genUniformSegRed lvl "intra_redomap" (pure w) reds_gpu mempty map_lam' arrs (const $ pure ())
     Op (Screma w arrs form) ->
       -- This screma is too complicated for us to immediately do
       -- anything, so split it up and try again.
@@ -318,24 +265,12 @@ intrablockStm map_in_block stm@(Let pat aux e) = do
         =<< runBuilderT (dissectScrema pat w form arrs) (scopeForSOACs scope)
     Op (Hist w arrs ops bucket_fun) -> do
       let bucket_fun' = soacsLambdaToGPU bucket_fun
-
-      (hist_res, stms) <- runBuilder (genUniformSegHist lvl "Uniform_segHist" (pure w) ops bucket_fun' arrs (const $ pure ()))
-      certifying (stmAuxCerts aux) $ do
-        addStms stms
-        zipWithM_
-          ( \pe v ->
-              letBindNames [patElemName pe] $
-                BasicOp $
-                  SubExp $
-                    Var v
-          )
-          (patElems pat)
-          hist_res
+      bindPatToRes pat <=< certifying (stmAuxCerts aux) $
+        genUniformSegHist lvl "Uniform_segHist" (pure w) ops bucket_fun' arrs (const $ pure ())
     Op (Stream w arrs accs lam) -> do
       types <- asksScope castScope
-      ((), stream_stms) <-
-        runBuilderT (sequentialStreamWholeArray pat w accs lam arrs) types
-      intrablockStms map_in_block stream_stms
+      intrablockStms map_in_block
+        =<< runBuilderT_ (sequentialStreamWholeArray pat w accs lam arrs) types
     _ ->
       addStm $ soacsStmToGPU stm
 
